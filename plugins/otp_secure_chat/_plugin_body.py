@@ -14,7 +14,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -218,6 +218,18 @@ class OTPChatPlugin(BasePlugin):
         return self._norm_id(dialog_id) in self._secure_dialogs()
 
     # ------------------------------------------------------------- outgoing
+    def _sent_map(self) -> dict:
+        m = getattr(self, "_sent", None)
+        if m is None:
+            m = self._sent = {}
+        return m
+
+    def _remember_sent(self, ct, pt):
+        m = self._sent_map()
+        m[ct] = pt
+        while len(m) > 50:
+            m.pop(next(iter(m)))
+
     def on_send_message_hook(self, account: int, params: Any) -> HookResult:
         if not self.get_setting("enabled", True):
             return HookResult()
@@ -236,7 +248,9 @@ class OTPChatPlugin(BasePlugin):
                 continue
             try:
                 e = self._engine()
-                setattr(params, field, e.encrypt(val))
+                ct = e.encrypt(val)
+                setattr(params, field, ct)
+                self._remember_sent(ct, val)
                 self._persist_otp(e.otp)
                 changed = True
                 self._diag("encrypted %s peer=%s mode=%s" % (field, did, e.mode))
@@ -255,7 +269,14 @@ class OTPChatPlugin(BasePlugin):
             return HookResult()
         msg = getattr(update, "message", None)
         body = getattr(msg, "message", None)
-        if not isinstance(body, str) or KEY_MARK not in body:
+        if not isinstance(body, str):
+            return HookResult()
+        own = self._sent_map().get(body)
+        if own is not None:          # our own echo: show the plaintext we sent
+            msg.message = own
+            self._diag("own outgoing shown as plaintext")
+            return HookResult(strategy=HookStrategy.MODIFY, update=update)
+        if KEY_MARK not in body:
             return HookResult()
         try:
             e = self._engine()
