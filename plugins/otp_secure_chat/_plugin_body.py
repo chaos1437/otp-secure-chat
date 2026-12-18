@@ -5,7 +5,8 @@ import os as _os
 import base64 as _b64
 from typing import Any
 
-from base_plugin import BasePlugin, HookResult, HookStrategy
+from base_plugin import (BasePlugin, HookResult, HookStrategy,
+                         MenuItemData, MenuItemType)
 
 __id__ = "otp_secure_chat"
 __name__ = "OTP Secure Chat"
@@ -13,7 +14,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.0.4"
+__version__ = "1.0.6"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -48,7 +49,49 @@ class OTPChatPlugin(BasePlugin):
         self.add_on_send_message_hook()
         for name in _INCOMING_UPDATES:
             self.add_hook(name)
+        try:
+            self.add_menu_item(MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text="Шифровать этот чат (вкл/выкл)",
+                on_click=self._toggle_chat,
+                on_long_click=self._copy_chat_id,
+                icon="msg_lock"))
+        except Exception:
+            self.logger.exception("menu item registration failed")
         self.logger.info("OTP Secure Chat loaded (v%s)", __version__)
+
+    def _current_dialog_id(self, context):
+        return context.get("dialog_id",
+                           context.get("chatId", context.get("userId")))
+
+    def _toggle_chat(self, context):
+        did = self._current_dialog_id(context)
+        if did is None:
+            return
+        key = str(did)
+        cur = self._secure_dialogs()
+        if key in cur:
+            cur.discard(key)
+            state = "ВЫКЛ"
+        else:
+            cur.add(key)
+            state = "ВКЛ"
+        self.set_setting("secret_dialogs", ",".join(sorted(cur)))
+        try:
+            from ui.bulletin import BulletinHelper
+            BulletinHelper.show_info(f"Шифрование чата: {state} ({key})")
+        except Exception:
+            pass
+
+    def _copy_chat_id(self, context):
+        did = self._current_dialog_id(context)
+        from android_utils import copy_to_clipboard
+        copy_to_clipboard("" if did is None else str(did))
+        try:
+            from ui.bulletin import BulletinHelper
+            BulletinHelper.show_info(f"ID чата: {did}")
+        except Exception:
+            pass
 
     # --------------------------------------------------------------- helpers
     def _mode(self) -> str:
@@ -95,7 +138,7 @@ class OTPChatPlugin(BasePlugin):
         return {s.strip() for s in raw.split(",") if s.strip()}
 
     def _is_secure(self, dialog_id) -> bool:
-        if self.get_setting("all_chats", True):
+        if self.get_setting("all_chats", False):
             return True
         return str(dialog_id) in self._secure_dialogs()
 
@@ -110,25 +153,27 @@ class OTPChatPlugin(BasePlugin):
     def on_send_message_hook(self, account: int, params: Any) -> HookResult:
         if not self.get_setting("enabled", True):
             return HookResult()
-        text = getattr(params, "message", None)
-        if not isinstance(text, str) or not text.strip():
-            return HookResult()
-        if text.startswith(KEY_MARK):
-            return HookResult()  # already ciphertext
         if not self._is_secure(self._dialog_id_of(params)):
             return HookResult()
-        try:
-            e = self._engine()
-            wire = e.encrypt(text)
-            self._persist_otp(e.otp)
-            params.message = wire
-            if self.get_setting("debug", False):
-                self.logger.debug("encrypted %d chars -> %d chars (%s)",
-                                  len(text), len(wire), e.mode)
-            return HookResult(strategy=HookStrategy.MODIFY, params=params)
-        except Exception:
-            self.logger.exception("encrypt failed")
-            return HookResult()
+        # Encrypt text body AND caption (media caption travels in params.caption).
+        changed = False
+        for field in ("message", "caption"):
+            val = getattr(params, field, None)
+            if not isinstance(val, str) or not val.strip():
+                continue
+            if val.startswith(KEY_MARK):
+                continue
+            try:
+                e = self._engine()
+                setattr(params, field, e.encrypt(val))
+                self._persist_otp(e.otp)
+                changed = True
+                if self.get_setting("debug", False):
+                    self.logger.debug("encrypted %s (%s)", field, e.mode)
+            except Exception:
+                self.logger.exception("encrypt %s failed", field)
+        return HookResult(strategy=HookStrategy.MODIFY, params=params) if changed \
+            else HookResult()
 
     # -------------------------------------------------------------- incoming
     def on_update_hook(self, update_name: str, account: int, update: Any) -> HookResult:
@@ -210,23 +255,23 @@ class OTPChatPlugin(BasePlugin):
                 Switch(key="enabled", text="Включить шифрование",
                        default=True, subtext="Шифровать исходящие и расшифровывать входящие"),
                 Selector(key="mode", text="Алгоритм", default=0,
-                         items=["paranoid: Salsa20+ChaCha20+SHAKE256 + OTP (каскад)",
-                                "pq: SHAKE256-спонж + SHA3-512 MAC (пост-квант)",
-                                "chacha: XChaCha20 + SHA3-256",
-                                "otp: Vernam (одноразовый блокнот)"]),
-                Selector(key="role", text="Роль (сторона)", default=0,
-                         items=["A (forward — ключ с начала)",
-                                "B (backward — ключ с конца)"]),
+                         items=["paranoid — каскад",
+                                "pq — SHAKE256",
+                                "chacha — XChaCha20",
+                                "otp — Vernam"]),
+                Selector(key="role", text="Роль (для otp)", default=0,
+                         items=["A — forward", "B — backward"]),
                 Input(key="password", text="Пароль", default="",
-                      subtext="Одинаковый на обеих сторонах (chacha/pq/paranoid)"),
+                      subtext="Одинаковый на обеих сторонах"),
                 Divider(),
                 Text(text=f"Ключ OTP: {status}"),
                 EditText(key="key_import", hint="base64 ключа…", multiline=False,
                          max_length=100000, on_change=self._import_key),
-                Switch(key="all_chats", text="Все чаты", default=True,
-                       subtext="Выкл — только ID из строки ниже"),
-                Input(key="secret_dialogs", text="ID чатов через запятую",
-                      default="", subtext="123456789,-1001234567890"),
+                Switch(key="all_chats", text="Шифровать все чаты",
+                       default=False,
+                       subtext="Выкл по умолчанию. Включай нужные чаты через меню чата"),
+                Input(key="secret_dialogs", text="Чаты (ID):", default="",
+                      subtext="Заполняется тумблером в меню чата"),
                 Switch(key="auto_decrypt", text="Расшифровывать входящие",
                        default=True),
                 Switch(key="debug", text="Debug-логи", default=False),
