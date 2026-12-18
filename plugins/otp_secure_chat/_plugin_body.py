@@ -14,7 +14,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.2.2"
+__version__ = "1.3.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -70,19 +70,53 @@ class OTPChatPlugin(BasePlugin):
         t = getattr(MenuItemType, "CHAT_ACTION_MENU", None)
         if t is None:
             return "no CHAT_ACTION_MENU"
+        self._menu_ids = []
+        raw = self._raw_list()
         try:
-            self.add_menu_item(MenuItemData(
+            last = "dialog_id != null"
+            for s in raw:
+                try:
+                    last += " && dialog_id != %d" % int(s)
+                except Exception:
+                    continue
+            self._menu_ids.append(self.add_menu_item(MenuItemData(
                 menu_type=t,
-                text="Шифровать этот чат",
-                subtext="включить / выключить",
-                on_click=self._toggle_chat,
+                text="🔒 Включить шифрование",
+                subtext="для этого чата",
+                on_click=self._enable_chat,
                 on_long_click=self._copy_chat_id,
                 icon="msg_lock",
-                condition="dialog_id != null",
-                priority=10))
-            return "ok: CHAT_ACTION_MENU"
+                condition=last,
+                priority=10)))
+            for s in raw:
+                try:
+                    cid = int(s)
+                except Exception:
+                    continue
+                self._menu_ids.append(self.add_menu_item(MenuItemData(
+                    menu_type=t,
+                    text="🔓 Выключить шифрование",
+                    subtext="чат зашифрован",
+                    on_click=self._disable_chat,
+                    icon="msg_lock",
+                    condition="dialog_id == %d" % cid,
+                    priority=11)))
+            return "ok: on=%d off=%d" % (len(raw), len(raw))
         except Exception as e:
             return f"add: {e!r}"
+
+    def _reregister_menu(self):
+        for mid in getattr(self, "_menu_ids", []) or []:
+            try:
+                self.remove_menu_item(mid)
+            except Exception:
+                pass
+        self._menu_ids = []
+        self.set_setting("menu_state", self._register_menu())
+
+    def _raw_list(self):
+        raw = self.get_setting("secret_dialogs", "") or ""
+        return [s.strip() for s in raw.split(",") if s.strip()]
 
     def _diag(self, msg):
         """Ring buffer of the last few events, readable from the settings page."""
@@ -93,10 +127,12 @@ class OTPChatPlugin(BasePlugin):
         except Exception:
             pass
 
-    def _bulletin(self, text, error=False):
+    def _bulletin(self, text, context=None, error=False):
         try:
             from ui.bulletin import BulletinHelper
-            (BulletinHelper.show_error if error else BulletinHelper.show_success)(text)
+            frag = (context or {}).get("fragment")
+            fn = BulletinHelper.show_error if error else BulletinHelper.show_success
+            fn(text, frag) if frag is not None else fn(text)
         except Exception as e:
             self._diag("bulletin failed: %r" % (e,))
 
@@ -141,24 +177,32 @@ class OTPChatPlugin(BasePlugin):
                     return v
         return None
 
-    def _toggle_chat(self, context):
+    def _enable_chat(self, context):
         did = self._current_dialog_id(context)
         if did is None:
-            self._diag("toggle: no dialog id; keys=%s" % (list(context.keys()),))
-            self._bulletin("Не понял ID чата", error=True)
+            self._diag("enable: no dialog id; keys=%s" % (list(context.keys()),))
+            self._bulletin("Не понял ID чата", context, error=True)
             return
-        key = self._norm_id(did)
-        cur = self._secure_dialogs()
-        if key in cur:
-            cur.discard(key)
-            state, ru = False, "ВЫКЛ"
-        else:
-            cur.add(key)
-            state, ru = True, "ВКЛ"
-        self.set_setting("secret_dialogs", ",".join(sorted(cur)))
-        self._diag("toggle %s -> %s (set=%s)" % (key, ru,
-                                                 self.get_setting("secret_dialogs", "")))
-        self._bulletin("Шифрование чата: %s" % ru)
+        n = self._norm_id(did)
+        raw = [s for s in self._raw_list() if self._norm_id(s) != n]
+        raw.append(str(int(did)))
+        self.set_setting("secret_dialogs", ",".join(raw))
+        self._diag("enable %s (set=%s)" % (did, self.get_setting("secret_dialogs", "")))
+        self._reregister_menu()
+        self._bulletin("Шифрование чата: ВКЛ", context)
+
+    def _disable_chat(self, context):
+        did = self._current_dialog_id(context)
+        if did is None:
+            self._diag("disable: no dialog id; keys=%s" % (list(context.keys()),))
+            self._bulletin("Не понял ID чата", context, error=True)
+            return
+        n = self._norm_id(did)
+        raw = [s for s in self._raw_list() if self._norm_id(s) != n]
+        self.set_setting("secret_dialogs", ",".join(raw))
+        self._diag("disable %s (set=%s)" % (did, self.get_setting("secret_dialogs", "")))
+        self._reregister_menu()
+        self._bulletin("Шифрование чата: ВЫКЛ", context)
 
     def _copy_chat_id(self, context):
         did = self._current_dialog_id(context)
