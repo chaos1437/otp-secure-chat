@@ -14,7 +14,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -23,6 +23,9 @@ __category__ = ["chats", "privacy", "tools"]
 MODES = ["paranoid", "pq", "chacha", "otp"]
 ROLES = ["A", "B"]
 KEY_MARK = "[[OC1|"
+# Streaming key sources are cached per path (a GB file must not be reloaded or
+# held twice; only the needed slice is ever read).
+_KEY_CACHE = {}
 _INCOMING_UPDATES = (
     "TL_updateNewMessage",
     "TL_updateNewChannelMessage",
@@ -232,11 +235,38 @@ class OTPChatPlugin(BasePlugin):
         except Exception:
             return None
 
+    def _key_source(self):
+        """Prefer a streaming file (any size); fall back to the built-in key.bin."""
+        path = (self.get_setting("otp_key_path", "") or "").strip()
+        if path:
+            try:
+                src = _KEY_CACHE.get(path)
+                if src is None or src.size != _os.path.getsize(path):
+                    src = FileSource(path)
+                    _KEY_CACHE[path] = src
+                return src
+            except Exception as e:
+                self._diag("key file open failed: %r" % (e,))
+                return None
+        data = self._load_key()
+        return BytesSource(data) if data else None
+
+    def _key_status(self) -> str:
+        path = (self.get_setting("otp_key_path", "") or "").strip()
+        if path:
+            try:
+                sz = _os.path.getsize(path)
+                return "%s — %.1f МБ" % (path, sz / 1048576.0)
+            except Exception:
+                return "файл не найден: %s" % path
+        k = self._load_key()
+        return ("встроенный: %d б" % len(k)) if k else "нет"
+
     def _otp_state(self):
-        key = self._load_key()
-        if not key:
+        src = self._key_source()
+        if src is None or getattr(src, "size", 0) < 64:
             return None
-        st = OtpKeyState(key=key, role=self._role())
+        st = OtpKeyState(key=src, role=self._role())
         st.outgoing_ptr = int(self.get_setting("out_ptr", st.outgoing_ptr))
         st.incoming_ptr = int(self.get_setting("in_ptr", st.incoming_ptr))
         return st
@@ -419,8 +449,6 @@ class OTPChatPlugin(BasePlugin):
         except Exception as e:
             return self._settings_error(f"ui.settings import: {e!r}")
         try:
-            key = self._load_key()
-            status = f"{len(key)} b" if key else "нет (нужен только для otp)"
             return [
                 Header(text="OTP Secure Chat"),
                 Text(text=f"v{__version__}", subtext="build"),
@@ -436,8 +464,10 @@ class OTPChatPlugin(BasePlugin):
                 Input(key="password", text="Пароль", default="",
                       subtext="Одинаковый на обеих сторонах"),
                 Divider(),
-                Text(text=f"Ключ OTP: {status}"),
-                EditText(key="key_import", hint="base64 ключа…", multiline=False,
+                Text(text=f"Ключ OTP: {self._key_status()}"),
+                Input(key="otp_key_path", text="Файл ключа (путь)", default="",
+                      subtext="/sdcard/Download/otp.key — размер любой"),
+                EditText(key="key_import", hint="base64 малого ключа…", multiline=False,
                          max_length=100000, on_change=self._import_key),
                 Switch(key="all_chats", text="Шифровать все чаты",
                        default=False,

@@ -34,6 +34,7 @@ import os
 import re
 import struct
 from dataclasses import dataclass, field
+from typing import Any
 
 MAGIC = b"OC1"
 MODE_BYTE = {"otp": 0, "chacha": 1, "paranoid": 2, "pq": 3}
@@ -168,20 +169,75 @@ def salsa20_stream(key: bytes, nonce8: bytes, length: int) -> bytes:
 # ----------------------------------------------------------------------------
 # OTP key material (Vernam)
 # ----------------------------------------------------------------------------
+class BytesSource:
+    """In-memory key (legacy small keys)."""
+
+    def __init__(self, data: bytes):
+        self.data = bytes(data)
+        self.size = len(self.data)
+
+    def read_at(self, off: int, n: int) -> bytes:
+        return self.data[off:off + n]
+
+
+class FileSource:
+    """Streaming key source: reads only the requested slice, so the key file may
+    be arbitrarily large (GBs) without loading it into RAM."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.size = os.path.getsize(path)
+        self._f = open(path, "rb")
+
+    def read_at(self, off: int, n: int) -> bytes:
+        if off < 0:
+            raise ValueError("negative key offset")
+        self._f.seek(off)
+        return self._f.read(n)
+
+    def close(self):
+        try:
+            self._f.close()
+        except Exception:
+            pass
+
+
+def open_key_source(spec) -> Any:
+    """Accept raw bytes, an existing source, or a filesystem path."""
+    if isinstance(spec, (bytes, bytearray)):
+        return BytesSource(bytes(spec))
+    if hasattr(spec, "read_at") and hasattr(spec, "size"):
+        return spec
+    if isinstance(spec, str):
+        return FileSource(spec)
+    raise ValueError("bad key source")
+
+
 @dataclass
 class OtpKeyState:
-    key: bytes
+    """Vernam pad state. `key` may be raw bytes (legacy, small) or any object
+    exposing `.size` and `.read_at(offset, n)` — so a multi-GB key file is read
+    lazily by offset instead of being loaded into memory."""
+    key: Any = None
     role: str = "A"
     outgoing_ptr: int = 0
     incoming_ptr: int = 0
 
     def __post_init__(self):
-        if self.role == "A":
-            self.outgoing_ptr = 0
-            self.incoming_ptr = len(self.key)
-        else:
-            self.outgoing_ptr = len(self.key)
-            self.incoming_ptr = 0
+        if isinstance(self.key, (bytes, bytearray)):
+            self.key = BytesSource(bytes(self.key))
+        if self.key is not None and not getattr(self, "_ptrs_set", False):
+            if self.role == "A":
+                self.outgoing_ptr, self.incoming_ptr = 0, self.key.size
+            else:
+                self.outgoing_ptr, self.incoming_ptr = self.key.size, 0
+
+    @property
+    def size(self) -> int:
+        return self.key.size if self.key is not None else 0
+
+    def mac_key(self) -> bytes:
+        return self.key.read_at(0, 32)
 
     def _chunk_out(self, n: int) -> int:
         if self.role == "A":
@@ -193,18 +249,18 @@ class OtpKeyState:
         return off
 
     def keystream_out(self, n: int) -> tuple[bytes, int]:
-        if self.role == "A" and self.outgoing_ptr + n > len(self.key):
+        if self.role == "A" and self.outgoing_ptr + n > self.size:
             raise ValueError("OTP key exhausted (outgoing)")
         if self.role == "B" and self.outgoing_ptr - n < 0:
             raise ValueError("OTP key exhausted (outgoing)")
         off = self._chunk_out(n)
-        ks = self.key[off:off + n]
+        ks = self.key.read_at(off, n)
         if self.role == "B":
             ks = ks[::-1]
         return ks, off
 
     def keystream_in(self, off: int, n: int) -> bytes:
-        ks = self.key[off:off + n]
+        ks = self.key.read_at(off, n)
         if self.role == "A":
             ks = ks[::-1]
         return ks
@@ -244,7 +300,7 @@ class Engine:
                 raise ValueError("otp mode needs a key file")
             ks, kpos = self.otp.keystream_out(len(pt))
             ct = _xor(pt, ks)
-            tag = _mac(self.otp.key[:32], MAGIC + nonce + ct)
+            tag = _mac(self.otp.mac_key(), MAGIC + nonce + ct)
         elif self.mode == "chacha":
             k1, km = self._keys(salt, 2)
             ct = _xor(pt, xchacha20_stream(k1, nonce[:24], len(pt)))
@@ -294,7 +350,7 @@ class Engine:
         if mode == "otp":
             if not self.otp:
                 raise ValueError("otp mode needs a key file")
-            _verify(tag, _mac(self.otp.key[:32], mac_input))
+            _verify(tag, _mac(self.otp.mac_key(), mac_input))
             pt = _xor(ct, self.otp.keystream_in(kpos, n))
         elif mode == "chacha":
             k1, km = self._keys(salt, 2)
@@ -338,7 +394,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -347,6 +403,9 @@ __category__ = ["chats", "privacy", "tools"]
 MODES = ["paranoid", "pq", "chacha", "otp"]
 ROLES = ["A", "B"]
 KEY_MARK = "[[OC1|"
+# Streaming key sources are cached per path (a GB file must not be reloaded or
+# held twice; only the needed slice is ever read).
+_KEY_CACHE = {}
 _INCOMING_UPDATES = (
     "TL_updateNewMessage",
     "TL_updateNewChannelMessage",
@@ -556,11 +615,38 @@ class OTPChatPlugin(BasePlugin):
         except Exception:
             return None
 
+    def _key_source(self):
+        """Prefer a streaming file (any size); fall back to the built-in key.bin."""
+        path = (self.get_setting("otp_key_path", "") or "").strip()
+        if path:
+            try:
+                src = _KEY_CACHE.get(path)
+                if src is None or src.size != _os.path.getsize(path):
+                    src = FileSource(path)
+                    _KEY_CACHE[path] = src
+                return src
+            except Exception as e:
+                self._diag("key file open failed: %r" % (e,))
+                return None
+        data = self._load_key()
+        return BytesSource(data) if data else None
+
+    def _key_status(self) -> str:
+        path = (self.get_setting("otp_key_path", "") or "").strip()
+        if path:
+            try:
+                sz = _os.path.getsize(path)
+                return "%s — %.1f МБ" % (path, sz / 1048576.0)
+            except Exception:
+                return "файл не найден: %s" % path
+        k = self._load_key()
+        return ("встроенный: %d б" % len(k)) if k else "нет"
+
     def _otp_state(self):
-        key = self._load_key()
-        if not key:
+        src = self._key_source()
+        if src is None or getattr(src, "size", 0) < 64:
             return None
-        st = OtpKeyState(key=key, role=self._role())
+        st = OtpKeyState(key=src, role=self._role())
         st.outgoing_ptr = int(self.get_setting("out_ptr", st.outgoing_ptr))
         st.incoming_ptr = int(self.get_setting("in_ptr", st.incoming_ptr))
         return st
@@ -743,8 +829,6 @@ class OTPChatPlugin(BasePlugin):
         except Exception as e:
             return self._settings_error(f"ui.settings import: {e!r}")
         try:
-            key = self._load_key()
-            status = f"{len(key)} b" if key else "нет (нужен только для otp)"
             return [
                 Header(text="OTP Secure Chat"),
                 Text(text=f"v{__version__}", subtext="build"),
@@ -760,8 +844,10 @@ class OTPChatPlugin(BasePlugin):
                 Input(key="password", text="Пароль", default="",
                       subtext="Одинаковый на обеих сторонах"),
                 Divider(),
-                Text(text=f"Ключ OTP: {status}"),
-                EditText(key="key_import", hint="base64 ключа…", multiline=False,
+                Text(text=f"Ключ OTP: {self._key_status()}"),
+                Input(key="otp_key_path", text="Файл ключа (путь)", default="",
+                      subtext="/sdcard/Download/otp.key — размер любой"),
+                EditText(key="key_import", hint="base64 малого ключа…", multiline=False,
                          max_length=100000, on_change=self._import_key),
                 Switch(key="all_chats", text="Шифровать все чаты",
                        default=False,
