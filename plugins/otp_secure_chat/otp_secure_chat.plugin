@@ -327,6 +327,7 @@ def _verify(tag: bytes, expected: bytes) -> None:
 # ===========================================================================
 import os as _os
 import base64 as _b64
+import time as _time
 from typing import Any
 
 from base_plugin import BasePlugin, HookResult, HookStrategy
@@ -337,7 +338,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.0.7"
+__version__ = "1.1.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -380,57 +381,105 @@ class OTPChatPlugin(BasePlugin):
             from base_plugin import MenuItemData, MenuItemType
         except Exception as e:
             return f"import: {e!r}"
-        ok, err = [], None
-        for tname in ("CHAT_ACTION_MENU", "MESSAGE_CONTEXT_MENU",
-                      "PROFILE_ACTION_MENU"):
-            t = getattr(MenuItemType, tname, None)
-            if t is None:
+        t = getattr(MenuItemType, "CHAT_ACTION_MENU", None)
+        if t is None:
+            return "no CHAT_ACTION_MENU"
+        try:
+            self.add_menu_item(MenuItemData(
+                menu_type=t,
+                text="Шифровать этот чат",
+                subtext="включить / выключить",
+                on_click=self._toggle_chat,
+                on_long_click=self._copy_chat_id,
+                icon="msg_lock",
+                condition="dialog_id != null",
+                priority=10))
+            return "ok: CHAT_ACTION_MENU"
+        except Exception as e:
+            return f"add: {e!r}"
+
+    def _diag(self, msg):
+        """Ring buffer of the last few events, readable from the settings page."""
+        try:
+            line = _time.strftime("%H:%M:%S ") + str(msg)
+            prev = self.get_setting("diag", "") or ""
+            self.set_setting("diag", (prev + "\n" + line)[-6000:])
+        except Exception:
+            pass
+
+    def _bulletin(self, text, error=False):
+        try:
+            from ui.bulletin import BulletinHelper
+            (BulletinHelper.show_error if error else BulletinHelper.show_success)(text)
+        except Exception as e:
+            self._diag("bulletin failed: %r" % (e,))
+
+    def _dialog_id_of(self, obj, _depth=0):
+        """Resolve any peer/message/context object to a numeric dialog id."""
+        if obj is None or _depth > 5:
+            return None
+        if isinstance(obj, int):
+            return obj
+        for meth in ("getDialogId",):
+            fn = getattr(obj, meth, None)
+            if callable(fn):
+                try:
+                    v = fn()
+                    if isinstance(v, int):
+                        return v
+                except Exception:
+                    pass
+        for attr in ("dialog_id", "peer_id", "peer", "userId", "chatId",
+                     "user_id", "chat_id", "channel_id", "id"):
+            v = getattr(obj, attr, None)
+            if v is None:
                 continue
-            try:
-                self.add_menu_item(MenuItemData(
-                    menu_type=t,
-                    text="Шифровать этот чат (вкл/выкл)",
-                    on_click=self._toggle_chat,
-                    icon="msg_lock"))
-                ok.append(tname)
-            except Exception as e:
-                err = f"{tname}: {e!r}"
-        if ok:
-            return "ok: " + ",".join(ok)
-        return err or "no menu types exposed"
+            if isinstance(v, int):
+                if attr == "channel_id":
+                    return -1000000000000 - v
+                if attr == "chat_id" and v > 0:
+                    return -v
+                return v
+            got = self._dialog_id_of(v, _depth + 1)
+            if got is not None:
+                return got
+        return None
 
     def _current_dialog_id(self, context):
-        return context.get("dialog_id",
-                           context.get("chatId", context.get("userId")))
+        for k in ("dialog_id", "chatId", "userId", "chat", "user"):
+            if context.get(k) is not None:
+                v = self._dialog_id_of(context[k])
+                if v is not None:
+                    return v
+        return None
 
     def _toggle_chat(self, context):
         did = self._current_dialog_id(context)
         if did is None:
+            self._diag("toggle: no dialog id; keys=%s" % (list(context.keys()),))
+            self._bulletin("Не понял ID чата", error=True)
             return
         key = str(did)
         cur = self._secure_dialogs()
         if key in cur:
             cur.discard(key)
-            state = "ВЫКЛ"
+            state, ru = False, "ВЫКЛ"
         else:
             cur.add(key)
-            state = "ВКЛ"
+            state, ru = True, "ВКЛ"
         self.set_setting("secret_dialogs", ",".join(sorted(cur)))
-        try:
-            from ui.bulletin import BulletinHelper
-            BulletinHelper.show_info(f"Шифрование чата: {state} ({key})")
-        except Exception:
-            pass
+        self._diag("toggle %s -> %s (set=%s)" % (key, ru,
+                                                 self.get_setting("secret_dialogs", "")))
+        self._bulletin("Шифрование чата: %s" % ru)
 
     def _copy_chat_id(self, context):
         did = self._current_dialog_id(context)
-        from android_utils import copy_to_clipboard
-        copy_to_clipboard("" if did is None else str(did))
         try:
-            from ui.bulletin import BulletinHelper
-            BulletinHelper.show_info(f"ID чата: {did}")
-        except Exception:
-            pass
+            from android_utils import copy_to_clipboard
+            copy_to_clipboard("" if did is None else str(did))
+        except Exception as e:
+            self._diag("copy id failed: %r" % (e,))
+        self._bulletin("ID чата: %s" % did)
 
     # --------------------------------------------------------------- helpers
     def _mode(self) -> str:
@@ -481,20 +530,16 @@ class OTPChatPlugin(BasePlugin):
             return True
         return str(dialog_id) in self._secure_dialogs()
 
-    def _dialog_id_of(self, obj):
-        for attr in ("dialog_id", "peer", "chatId", "userId"):
-            v = getattr(obj, attr, None)
-            if v is not None:
-                return v
-        return None
-
     # ------------------------------------------------------------- outgoing
     def on_send_message_hook(self, account: int, params: Any) -> HookResult:
         if not self.get_setting("enabled", True):
             return HookResult()
-        if not self._is_secure(self._dialog_id_of(params)):
+        did = self._dialog_id_of(params)
+        if not self._is_secure(did):
+            if self.get_setting("debug", False):
+                self._diag("send skip: peer=%s set=%s" % (
+                    did, self.get_setting("secret_dialogs", "")))
             return HookResult()
-        # Encrypt text body AND caption (media caption travels in params.caption).
         changed = False
         for field in ("message", "caption"):
             val = getattr(params, field, None)
@@ -507,10 +552,10 @@ class OTPChatPlugin(BasePlugin):
                 setattr(params, field, e.encrypt(val))
                 self._persist_otp(e.otp)
                 changed = True
-                if self.get_setting("debug", False):
-                    self.logger.debug("encrypted %s (%s)", field, e.mode)
-            except Exception:
+                self._diag("encrypted %s peer=%s mode=%s" % (field, did, e.mode))
+            except Exception as exc:
                 self.logger.exception("encrypt %s failed", field)
+                self._diag("encrypt %s FAILED: %r" % (field, exc))
         return HookResult(strategy=HookStrategy.MODIFY, params=params) if changed \
             else HookResult()
 
@@ -535,8 +580,7 @@ class OTPChatPlugin(BasePlugin):
             return HookResult(strategy=HookStrategy.MODIFY, update=update)
         except Exception as exc:
             # not ours / wrong key -> leave ciphertext, never crash the update
-            if self.get_setting("debug", False):
-                self.logger.debug("skip incoming: %s", exc)
+            self._diag("decrypt skip %s: %r" % (update_name, exc))
             return HookResult()
 
     # --------------------------------------------------------------- settings
@@ -615,6 +659,11 @@ class OTPChatPlugin(BasePlugin):
                        default=True),
                 Switch(key="debug", text="Debug-логи", default=False),
                 Text(text=f"Меню: {self.get_setting('menu_state', '—')}"),
+                Divider(),
+                Text(text="Логи (выдели → скопируй и кинь мне):",
+                     subtext="Что видит плагин в хуках"),
+                EditText(key="diag", hint="пока пусто…", multiline=True,
+                         max_length=200000),
             ]
         except Exception as e:
             return self._settings_error(f"build: {e!r}")
