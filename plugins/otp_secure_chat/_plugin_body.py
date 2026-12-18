@@ -13,7 +13,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -213,12 +213,10 @@ class OTPChatPlugin(BasePlugin):
                          items=["paranoid: Salsa20+ChaCha20+SHAKE256 + OTP (каскад)",
                                 "pq: SHAKE256-спонж + SHA3-512 MAC (пост-квант)",
                                 "chacha: XChaCha20 + SHA3-256",
-                                "otp: Vernam (одноразовый блокнот)"],
-                         subtext="Ключи и MAC везде из SHAKE256/SHA3 — пост-квантово"),
+                                "otp: Vernam (одноразовый блокнот)"]),
                 Selector(key="role", text="Роль (сторона)", default=0,
                          items=["A (forward — ключ с начала)",
-                                "B (backward — ключ с конца)"],
-                         subtext="Только для otp: на двух устройствах A и B"),
+                                "B (backward — ключ с конца)"]),
                 Input(key="password", text="Пароль", default="",
                       subtext="Одинаковый на обеих сторонах (chacha/pq/paranoid)"),
                 Divider(),
