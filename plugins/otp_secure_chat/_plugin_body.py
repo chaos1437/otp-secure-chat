@@ -14,7 +14,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.1.2"
+__version__ = "1.2.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -28,6 +28,14 @@ _INCOMING_UPDATES = (
     "TL_updateNewChannelMessage",
     "TL_updateEditMessage",
     "TL_updateEditChannelMessage",
+)
+# Encrypt at the REQUEST layer (after the local echo is built), so the sender's
+# own chat shows plaintext while the wire carries ciphertext.
+_SEND_REQUESTS = (
+    "TL_messages_sendMessage",
+    "TL_messages_sendMedia",
+    "TL_messages_sendMultiMedia",
+    "TL_messages_editMessage",
 )
 
 
@@ -48,6 +56,8 @@ class OTPChatPlugin(BasePlugin):
     def on_plugin_load(self):
         self.add_on_send_message_hook()
         for name in _INCOMING_UPDATES:
+            self.add_hook(name)
+        for name in _SEND_REQUESTS:
             self.add_hook(name)
         self.set_setting("menu_state", self._register_menu())
         self.logger.info("OTP Secure Chat loaded (v%s)", __version__)
@@ -231,17 +241,27 @@ class OTPChatPlugin(BasePlugin):
             m.pop(next(iter(m)))
 
     def on_send_message_hook(self, account: int, params: Any) -> HookResult:
+        # Encryption happens in pre_request_hook, NOT here: this hook runs before
+        # the local message is built, so encrypting here would show ciphertext in
+        # the sender's own chat. Leave it untouched.
+        return HookResult()
+
+    # Request layer: ciphertext goes on the wire, local chat stays readable.
+    def pre_request_hook(self, request_name: str, account: int,
+                         request: Any) -> HookResult:
+        if request_name not in _SEND_REQUESTS:
+            return HookResult()
         if not self.get_setting("enabled", True):
             return HookResult()
-        did = self._dialog_id_of(params)
+        did = self._dialog_id_of(request)
         if not self._is_secure(did):
             if self.get_setting("debug", False):
-                self._diag("send skip: peer=%s set=%s" % (
-                    did, self.get_setting("secret_dialogs", "")))
+                self._diag("req skip %s: peer=%s set=%s" % (
+                    request_name, did, self.get_setting("secret_dialogs", "")))
             return HookResult()
         changed = False
         for field in ("message", "caption"):
-            val = getattr(params, field, None)
+            val = getattr(request, field, None)
             if not isinstance(val, str) or not val.strip():
                 continue
             if val.startswith(KEY_MARK):
@@ -249,15 +269,30 @@ class OTPChatPlugin(BasePlugin):
             try:
                 e = self._engine()
                 ct = e.encrypt(val)
-                setattr(params, field, ct)
+                setattr(request, field, ct)
                 self._remember_sent(ct, val)
                 self._persist_otp(e.otp)
                 changed = True
-                self._diag("encrypted %s peer=%s mode=%s" % (field, did, e.mode))
+                self._diag("encrypted %s.%s peer=%s mode=%s" % (
+                    request_name, field, did, e.mode))
             except Exception as exc:
                 self.logger.exception("encrypt %s failed", field)
                 self._diag("encrypt %s FAILED: %r" % (field, exc))
-        return HookResult(strategy=HookStrategy.MODIFY, params=params) if changed \
+        # media captions live inside the InputMedia object
+        media = getattr(request, "media", None)
+        cap = getattr(media, "caption", None)
+        if isinstance(cap, str) and cap.strip() and not cap.startswith(KEY_MARK):
+            try:
+                e = self._engine()
+                ct = e.encrypt(cap)
+                media.caption = ct
+                self._remember_sent(ct, cap)
+                self._persist_otp(e.otp)
+                changed = True
+                self._diag("encrypted media.caption peer=%s" % did)
+            except Exception as exc:
+                self._diag("encrypt media.caption FAILED: %r" % (exc,))
+        return HookResult(strategy=HookStrategy.MODIFY, request=request) if changed \
             else HookResult()
 
     # -------------------------------------------------------------- incoming

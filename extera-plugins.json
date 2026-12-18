@@ -8,7 +8,7 @@
       "id": "otp_secure_chat",
       "name": "OTP Secure Chat",
       "description": "Шифрование поверх чата: OTP (Vernam) + парольный каскад. Обычный клиент видит шифротекст, этот мод — открытый текст.",
-      "version": "1.1.2",
+      "version": "1.2.0",
       "icon": "exteraPlugins/1",
       "app_version": ">=12.5.1",
       "sdk_version": ">=1.4.4.3",
@@ -17,8 +17,8 @@
         "privacy"
       ],
       "file": "plugins/otp_secure_chat/otp_secure_chat.plugin",
-      "sha256": "a3539bb61342ab92f6f8dfd96be8ce9c55e839a128ddebcec3bf87b361616458",
-      "size": 27452,
+      "sha256": "6a492974e04147e7c39022a1931481146b5895af20c9e75824eda170f1f59907",
+      "size": 29039,
       "updated_at": "2026-12-18T00:00:00Z"
     }
   ]
