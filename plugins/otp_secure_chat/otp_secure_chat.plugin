@@ -329,8 +329,7 @@ import os as _os
 import base64 as _b64
 from typing import Any
 
-from base_plugin import (BasePlugin, HookResult, HookStrategy,
-                         MenuItemData, MenuItemType)
+from base_plugin import BasePlugin, HookResult, HookStrategy
 
 __id__ = "otp_secure_chat"
 __name__ = "OTP Secure Chat"
@@ -338,7 +337,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.0.6"
+__version__ = "1.0.7"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -373,16 +372,32 @@ class OTPChatPlugin(BasePlugin):
         self.add_on_send_message_hook()
         for name in _INCOMING_UPDATES:
             self.add_hook(name)
-        try:
-            self.add_menu_item(MenuItemData(
-                menu_type=MenuItemType.CHAT_ACTION_MENU,
-                text="Шифровать этот чат (вкл/выкл)",
-                on_click=self._toggle_chat,
-                on_long_click=self._copy_chat_id,
-                icon="msg_lock"))
-        except Exception:
-            self.logger.exception("menu item registration failed")
+        self.set_setting("menu_state", self._register_menu())
         self.logger.info("OTP Secure Chat loaded (v%s)", __version__)
+
+    def _register_menu(self) -> str:
+        try:
+            from base_plugin import MenuItemData, MenuItemType
+        except Exception as e:
+            return f"import: {e!r}"
+        ok, err = [], None
+        for tname in ("CHAT_ACTION_MENU", "MESSAGE_CONTEXT_MENU",
+                      "PROFILE_ACTION_MENU"):
+            t = getattr(MenuItemType, tname, None)
+            if t is None:
+                continue
+            try:
+                self.add_menu_item(MenuItemData(
+                    menu_type=t,
+                    text="Шифровать этот чат (вкл/выкл)",
+                    on_click=self._toggle_chat,
+                    icon="msg_lock"))
+                ok.append(tname)
+            except Exception as e:
+                err = f"{tname}: {e!r}"
+        if ok:
+            return "ok: " + ",".join(ok)
+        return err or "no menu types exposed"
 
     def _current_dialog_id(self, context):
         return context.get("dialog_id",
@@ -599,6 +614,7 @@ class OTPChatPlugin(BasePlugin):
                 Switch(key="auto_decrypt", text="Расшифровывать входящие",
                        default=True),
                 Switch(key="debug", text="Debug-логи", default=False),
+                Text(text=f"Меню: {self.get_setting('menu_state', '—')}"),
             ]
         except Exception as e:
             return self._settings_error(f"build: {e!r}")
