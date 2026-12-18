@@ -394,7 +394,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -555,15 +555,40 @@ class OTPChatPlugin(BasePlugin):
     def _current_dialog_id(self, context):
         for k in ("dialog_id", "chatId", "userId", "chat", "user"):
             if context.get(k) is not None:
-                v = self._dialog_id_of(context[k])
-                if v is not None:
-                    return v
+                v = context[k]
+                try:
+                    return int(v)          # plain int or a Java Long/Integer
+                except Exception:
+                    pass
+                got = self._dialog_id_of(v)
+                if got is not None:
+                    return got
         return None
 
     def _enable_chat(self, context):
+        try:
+            return self._do_enable(context)
+        except Exception as e:
+            self._diag("enable EXC: %r ctx=%r" % (e, context))
+            self._bulletin("Ошибка: %r" % (e,), context, error=True)
+
+    def _disable_chat(self, context):
+        try:
+            return self._do_disable(context)
+        except Exception as e:
+            self._diag("disable EXC: %r ctx=%r" % (e, context))
+            self._bulletin("Ошибка: %r" % (e,), context, error=True)
+
+    def _ctx_dump(self, context):
+        try:
+            return {str(k): type(context[k]).__name__ for k in context.keys()}
+        except Exception as e:
+            return "ctx dump failed: %r (%r)" % (e, context)
+
+    def _do_enable(self, context):
         did = self._current_dialog_id(context)
+        self._diag("enable click: id=%s ctx=%s" % (did, self._ctx_dump(context)))
         if did is None:
-            self._diag("enable: no dialog id; keys=%s" % (list(context.keys()),))
             self._bulletin("Не понял ID чата", context, error=True)
             return
         n = self._norm_id(did)
@@ -574,10 +599,10 @@ class OTPChatPlugin(BasePlugin):
         self._reregister_menu()
         self._bulletin("Шифрование чата: ВКЛ", context)
 
-    def _disable_chat(self, context):
+    def _do_disable(self, context):
         did = self._current_dialog_id(context)
+        self._diag("disable click: id=%s ctx=%s" % (did, self._ctx_dump(context)))
         if did is None:
-            self._diag("disable: no dialog id; keys=%s" % (list(context.keys()),))
             self._bulletin("Не понял ID чата", context, error=True)
             return
         n = self._norm_id(did)
