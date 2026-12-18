@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "OTP Secure Chat",
+  "description": "Шифрование поверх Telegram: OTP/Vernam + парольный каскад (exteraGram plugin).",
+  "author": "@tortureenjoyer",
+  "homepage": "",
+  "plugins": [
+    {
+      "id": "otp_secure_chat",
+      "name": "OTP Secure Chat",
+      "description": "Шифрование поверх чата: OTP (Vernam) + парольный каскад. Обычный клиент видит шифротекст, этот мод — открытый текст.",
+      "author": "@tortureenjoyer",
+      "version": "1.0.0",
+      "icon": "exteraPlugins/1",
+      "app_version": ">=12.5.1",
+      "sdk_version": ">=1.4.4.3",
+      "category": [
+        "chats",
+        "privacy"
+      ],
+      "file": "plugins/otp_secure_chat/otp_secure_chat.plugin",
+      "sha256": "756d3dcd7f05d4b4123528186819ddf6242da1062c11d8f41b0eb330c06c5848",
+      "size": 21815,
+      "updated_at": "2026-12-18T00:00:00Z"
+    }
+  ]
+}

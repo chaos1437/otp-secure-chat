@@ -1,0 +1,550 @@
+"""
+otp_core — pure-Python cipher core for the exteraGram "OTP Secure Chat" plugin.
+
+Pure stdlib only (the exteraGram plugin runtime forbids binary wheels, so no
+`cryptography` / `pycryptodome`).  Everything here is hand-rolled and UNAUDITED.
+
+Post-quantum note
+-----------------
+Confidentiality here is *symmetric only* (pre-shared key/passphrase, no key
+exchange), so it is already quantum-resistant: a 256-bit key only drops to
+128-bit against Grover.  On top of that, every mode derives keys and MACs from
+SHAKE256 / SHA3 (Keccak, hash-based) — quantum-safe by construction.
+
+Modes
+-----
+  otp       Vernam one-time pad from a shared key file (information-theoretic).
+  chacha    XChaCha20 (RFC 8439 + HChaCha20) + SHA3-256 MAC, PQ-hash KDF.
+  pq        SHAKE256 sponge stream cipher + SHA3-512 MAC, SHAKE KDF. Fully
+            hash-based / post-quantum.
+  paranoid  cascade: Salsa20 -> XOR XChaCha20 -> XOR SHAKE256 stream, so a break
+            in any one primitive (classical or PQ-hash) is not enough. SHA3-512 MAC.
+
+Wire text (a plain client sees only this):
+  [[OC1|<mode>|<base64 payload>]]
+Payload (binary):
+  b"OC1" | mode(1) | kpos(u64 LE) | salt(16) | nonce(32) | tag(64) | ct
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import os
+import re
+import struct
+from dataclasses import dataclass, field
+
+MAGIC = b"OC1"
+MODE_BYTE = {"otp": 0, "chacha": 1, "paranoid": 2, "pq": 3}
+BYTE_MODE = {v: k for k, v in MODE_BYTE.items()}
+WIRE_RE = re.compile(r"\[\[OC1\|([a-z]+)\|([A-Za-z0-9+/=]+)\]\]")
+TAG_LEN = 64
+SALT_LEN = 16
+NONCE_LEN = 32
+
+
+# ----------------------------------------------------------------------------
+# KDF (scrypt + SHAKE256 expand — hash-based / PQ)
+# ----------------------------------------------------------------------------
+def kdf(password: str, salt: bytes, length: int = 32,
+        n: int = 2 ** 15, r: int = 8, p: int = 1) -> bytes:
+    return hashlib.scrypt(password.encode("utf-8"), salt=salt,
+                          n=n, r=r, p=p, dklen=length, maxmem=64 * 1024 * 1024)
+
+
+def shake_expand(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes:
+    return hashlib.shake_256(ikm + salt + info).digest(length)
+
+
+def shake_stream(key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    ctr = 0
+    while len(out) < length:
+        out += hashlib.shake_256(
+            key + nonce + b"stream" + struct.pack("<Q", ctr)).digest(64)
+        ctr += 1
+    return bytes(out[:length])
+
+
+def _xor(a: bytes, b: bytes) -> bytes:
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+# ----------------------------------------------------------------------------
+# ChaCha20 / XChaCha20
+# ----------------------------------------------------------------------------
+_M32 = 0xFFFFFFFF
+
+
+def _rotl(v: int, c: int) -> int:
+    return ((v << c) & _M32) | (v >> (32 - c))
+
+
+def _chacha_qr(s, a, b, c, d):
+    s[a] = (s[a] + s[b]) & _M32; s[d] ^= s[a]; s[d] = _rotl(s[d], 16)
+    s[c] = (s[c] + s[d]) & _M32; s[b] ^= s[c]; s[b] = _rotl(s[b], 12)
+    s[a] = (s[a] + s[b]) & _M32; s[d] ^= s[a]; s[d] = _rotl(s[d], 8)
+    s[c] = (s[c] + s[d]) & _M32; s[b] ^= s[c]; s[b] = _rotl(s[b], 7)
+
+
+def _chacha_block(key: bytes, counter: int, nonce: bytes) -> bytes:
+    const = b"expand 32-byte k"
+    st = list(struct.unpack("<4I", const)) + \
+        list(struct.unpack("<8I", key)) + \
+        [counter & _M32] + \
+        list(struct.unpack("<3I", nonce))
+    w = st[:]
+    for _ in range(10):
+        _chacha_qr(w, 0, 4, 8, 12); _chacha_qr(w, 1, 5, 9, 13)
+        _chacha_qr(w, 2, 6, 10, 14); _chacha_qr(w, 3, 7, 11, 15)
+        _chacha_qr(w, 0, 5, 10, 15); _chacha_qr(w, 1, 6, 11, 12)
+        _chacha_qr(w, 2, 7, 8, 13); _chacha_qr(w, 3, 4, 9, 14)
+    return struct.pack("<16I", *[(w[i] + st[i]) & _M32 for i in range(16)])
+
+
+def _hchacha20(key: bytes, nonce16: bytes) -> bytes:
+    const = b"expand 32-byte k"
+    st = list(struct.unpack("<4I", const)) + \
+        list(struct.unpack("<8I", key)) + list(struct.unpack("<4I", nonce16))
+    for _ in range(10):
+        _chacha_qr(st, 0, 4, 8, 12); _chacha_qr(st, 1, 5, 9, 13)
+        _chacha_qr(st, 2, 6, 10, 14); _chacha_qr(st, 3, 7, 11, 15)
+        _chacha_qr(st, 0, 5, 10, 15); _chacha_qr(st, 1, 6, 11, 12)
+        _chacha_qr(st, 2, 7, 8, 13); _chacha_qr(st, 3, 4, 9, 14)
+    return struct.pack("<8I", *(st[0:4] + st[12:16]))
+
+
+def chacha20_stream(key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    ctr = 0
+    while len(out) < length:
+        out += _chacha_block(key, ctr, nonce)
+        ctr += 1
+    return bytes(out[:length])
+
+
+def xchacha20_stream(key: bytes, nonce24: bytes, length: int) -> bytes:
+    sub = _hchacha20(key, nonce24[:16])
+    return chacha20_stream(sub, b"\x00\x00\x00\x00" + nonce24[16:24], length)
+
+
+# ----------------------------------------------------------------------------
+# Salsa20/20
+# ----------------------------------------------------------------------------
+def _salsa_qr(x, a, b, c, d):
+    x[b] ^= _rotl((x[a] + x[d]) & _M32, 7)
+    x[c] ^= _rotl((x[b] + x[a]) & _M32, 9)
+    x[d] ^= _rotl((x[c] + x[b]) & _M32, 13)
+    x[a] ^= _rotl((x[d] + x[c]) & _M32, 18)
+
+
+def _salsa_block(key: bytes, nonce8: bytes, counter: int) -> bytes:
+    c = list(struct.unpack("<4I", b"expand 32-byte k"))
+    k = list(struct.unpack("<8I", key))
+    n = list(struct.unpack("<2I", nonce8))
+    st = [c[0], k[0], k[1], k[2],
+          k[3], c[1], n[0], n[1],
+          counter & _M32, (counter >> 32) & _M32, c[2], k[4],
+          k[5], k[6], k[7], c[3]]
+    x = st[:]
+    for _ in range(10):
+        _salsa_qr(x, 0, 4, 8, 12); _salsa_qr(x, 5, 9, 13, 1)
+        _salsa_qr(x, 10, 14, 2, 6); _salsa_qr(x, 15, 3, 7, 11)
+        _salsa_qr(x, 0, 1, 2, 3); _salsa_qr(x, 5, 6, 7, 4)
+        _salsa_qr(x, 10, 11, 8, 9); _salsa_qr(x, 15, 12, 13, 14)
+    return struct.pack("<16I", *[(x[i] + st[i]) & _M32 for i in range(16)])
+
+
+def salsa20_stream(key: bytes, nonce8: bytes, length: int) -> bytes:
+    out = bytearray()
+    ctr = 0
+    while len(out) < length:
+        out += _salsa_block(key, nonce8, ctr)
+        ctr += 1
+    return bytes(out[:length])
+
+
+# ----------------------------------------------------------------------------
+# OTP key material (Vernam)
+# ----------------------------------------------------------------------------
+@dataclass
+class OtpKeyState:
+    key: bytes
+    role: str = "A"
+    outgoing_ptr: int = 0
+    incoming_ptr: int = 0
+
+    def __post_init__(self):
+        if self.role == "A":
+            self.outgoing_ptr = 0
+            self.incoming_ptr = len(self.key)
+        else:
+            self.outgoing_ptr = len(self.key)
+            self.incoming_ptr = 0
+
+    def _chunk_out(self, n: int) -> int:
+        if self.role == "A":
+            off = self.outgoing_ptr
+            self.outgoing_ptr += n
+        else:
+            self.outgoing_ptr -= n
+            off = self.outgoing_ptr
+        return off
+
+    def keystream_out(self, n: int) -> tuple[bytes, int]:
+        if self.role == "A" and self.outgoing_ptr + n > len(self.key):
+            raise ValueError("OTP key exhausted (outgoing)")
+        if self.role == "B" and self.outgoing_ptr - n < 0:
+            raise ValueError("OTP key exhausted (outgoing)")
+        off = self._chunk_out(n)
+        ks = self.key[off:off + n]
+        if self.role == "B":
+            ks = ks[::-1]
+        return ks, off
+
+    def keystream_in(self, off: int, n: int) -> bytes:
+        ks = self.key[off:off + n]
+        if self.role == "A":
+            ks = ks[::-1]
+        return ks
+
+
+# ----------------------------------------------------------------------------
+# Engine
+# ----------------------------------------------------------------------------
+def _mac(key: bytes, data: bytes) -> bytes:
+    # SHA3-512 (64 bytes) — hash-based / post-quantum MAC.
+    return hmac.new(key, data, hashlib.sha3_512).digest()
+
+
+@dataclass
+class Engine:
+    mode: str = "paranoid"
+    password: str = ""
+    role: str = "A"
+    otp: OtpKeyState | None = None
+    kdf_n: int = 2 ** 15
+    _counter: int = field(default=0)
+
+    def _keys(self, salt: bytes, n_keys: int) -> list[bytes]:
+        master = kdf(self.password, salt, 32, n=self.kdf_n)
+        return [shake_expand(master, salt, f"key{i}".encode(), 32)
+                for i in range(n_keys)]
+
+    # ------------------------------------------------------------------ encrypt
+    def encrypt(self, plaintext: str) -> str:
+        pt = plaintext.encode("utf-8")
+        salt = os.urandom(SALT_LEN)
+        nonce = os.urandom(NONCE_LEN)
+        kpos = 0
+
+        if self.mode == "otp":
+            if not self.otp:
+                raise ValueError("otp mode needs a key file")
+            ks, kpos = self.otp.keystream_out(len(pt))
+            ct = _xor(pt, ks)
+            tag = _mac(self.otp.key[:32], MAGIC + nonce + ct)
+        elif self.mode == "chacha":
+            k1, km = self._keys(salt, 2)
+            ct = _xor(pt, xchacha20_stream(k1, nonce[:24], len(pt)))
+            tag = _mac(km, MAGIC + nonce + ct)
+        elif self.mode == "pq":
+            k1, km = self._keys(salt, 2)
+            ct = _xor(pt, shake_stream(k1, nonce, len(pt)))
+            tag = _mac(km, MAGIC + nonce + ct)
+        elif self.mode == "paranoid":
+            k1, k2, k3, km = self._keys(salt, 4)
+            s = salsa20_stream(k1, nonce[:8], len(pt))
+            c = xchacha20_stream(k2, nonce[:24], len(pt))
+            h = shake_stream(k3, nonce, len(pt))
+            ct = _xor(pt, _xor(_xor(s, c), h))
+            if self.otp:
+                ks, kpos = self.otp.keystream_out(len(pt))
+                ct = _xor(ct, ks)
+            tag = _mac(km, MAGIC + nonce + ct)
+        else:
+            raise ValueError(f"unknown mode {self.mode}")
+
+        payload = MAGIC + bytes([MODE_BYTE[self.mode]]) + \
+            struct.pack("<Q", kpos) + salt + nonce + tag + ct
+        return "[[OC1|%s|%s]]" % (self.mode, base64.b64encode(payload).decode())
+
+    # ------------------------------------------------------------------ decrypt
+    def decrypt(self, wire: str) -> str:
+        m = WIRE_RE.search(wire)
+        if not m:
+            raise ValueError("not an OTP message")
+        mode, b64 = m.group(1), m.group(2)
+        payload = base64.b64decode(b64)
+        if payload[:3] != MAGIC:
+            raise ValueError("bad magic")
+        mb = payload[3]
+        kpos = struct.unpack("<Q", payload[4:12])[0]
+        salt = payload[12:12 + SALT_LEN]
+        off = 12 + SALT_LEN
+        nonce = payload[off:off + NONCE_LEN]
+        tag = payload[off + NONCE_LEN:off + NONCE_LEN + TAG_LEN]
+        ct = payload[off + NONCE_LEN + TAG_LEN:]
+        if BYTE_MODE[mb] != mode:
+            raise ValueError("mode mismatch")
+        n = len(ct)
+        mac_input = MAGIC + nonce + ct
+
+        if mode == "otp":
+            if not self.otp:
+                raise ValueError("otp mode needs a key file")
+            _verify(tag, _mac(self.otp.key[:32], mac_input))
+            pt = _xor(ct, self.otp.keystream_in(kpos, n))
+        elif mode == "chacha":
+            k1, km = self._keys(salt, 2)
+            _verify(tag, _mac(km, mac_input))
+            pt = _xor(ct, xchacha20_stream(k1, nonce[:24], n))
+        elif mode == "pq":
+            k1, km = self._keys(salt, 2)
+            _verify(tag, _mac(km, mac_input))
+            pt = _xor(ct, shake_stream(k1, nonce, n))
+        elif mode == "paranoid":
+            k1, k2, k3, km = self._keys(salt, 4)
+            _verify(tag, _mac(km, mac_input))
+            body = _xor(ct, self.otp.keystream_in(kpos, n)) if self.otp else ct
+            s = salsa20_stream(k1, nonce[:8], n)
+            c = xchacha20_stream(k2, nonce[:24], n)
+            h = shake_stream(k3, nonce, n)
+            pt = _xor(body, _xor(_xor(s, c), h))
+        else:
+            raise ValueError("unknown mode")
+
+        return pt.decode("utf-8")
+
+
+def _verify(tag: bytes, expected: bytes) -> None:
+    if not hmac.compare_digest(tag, expected):
+        raise ValueError("authentication failed (wrong password/key or tampered)")
+
+# ===========================================================================
+#  exteraGram plugin body  (appended to otp_core by build_plugin.py)
+# ===========================================================================
+import os as _os
+import base64 as _b64
+from typing import Any
+
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from ui.settings import Header, Switch, Selector, Input, EditText, Text, Divider
+
+__id__ = "otp_secure_chat"
+__name__ = "OTP Secure Chat"
+__description__ = (
+    "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
+    "Обычный клиент видит шифротекст, этот мод — открытый текст."
+)
+__author__ = "@tortureenjoyer"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+__category__ = ["chats", "privacy", "tools"]
+
+MODES = ["paranoid", "pq", "chacha", "otp"]
+ROLES = ["A", "B"]
+KEY_MARK = "[[OC1|"
+_INCOMING_UPDATES = (
+    "TL_updateNewMessage",
+    "TL_updateNewChannelMessage",
+    "TL_updateEditMessage",
+    "TL_updateEditChannelMessage",
+)
+
+
+def _plugin_dir() -> str:
+    try:
+        from file_utils import get_plugins_dir, ensure_dir_exists
+        d = _os.path.join(get_plugins_dir(), __id__)
+        ensure_dir_exists(d)
+        return d
+    except Exception:
+        d = _os.path.join(_os.path.expanduser("~"), "." + __id__)
+        _os.makedirs(d, exist_ok=True)
+        return d
+
+
+class OTPChatPlugin(BasePlugin):
+    # ------------------------------------------------------------------ setup
+    def on_plugin_load(self):
+        self.add_on_send_message_hook()
+        for name in _INCOMING_UPDATES:
+            self.add_hook(name)
+        self.logger.info("OTP Secure Chat loaded (v%s)", __version__)
+
+    # --------------------------------------------------------------- helpers
+    def _mode(self) -> str:
+        i = int(self.get_setting("mode", 0) or 0)
+        return MODES[i] if 0 <= i < len(MODES) else MODES[0]
+
+    def _role(self) -> str:
+        i = int(self.get_setting("role", 0) or 0)
+        return ROLES[i] if 0 <= i < len(ROLES) else ROLES[0]
+
+    def _key_path(self) -> str:
+        return _os.path.join(_plugin_dir(), "key.bin")
+
+    def _load_key(self):
+        try:
+            with open(self._key_path(), "rb") as f:
+                return f.read()
+        except Exception:
+            return None
+
+    def _otp_state(self):
+        key = self._load_key()
+        if not key:
+            return None
+        st = OtpKeyState(key=key, role=self._role())
+        st.outgoing_ptr = int(self.get_setting("out_ptr", st.outgoing_ptr))
+        st.incoming_ptr = int(self.get_setting("in_ptr", st.incoming_ptr))
+        return st
+
+    def _persist_otp(self, st):
+        if st is not None:
+            self.set_setting("out_ptr", st.outgoing_ptr)
+            self.set_setting("in_ptr", st.incoming_ptr)
+
+    def _engine(self):
+        e = Engine(mode=self._mode(),
+                   password=self.get_setting("password", "") or "",
+                   role=self._role(),
+                   otp=self._otp_state())
+        return e
+
+    def _secure_dialogs(self) -> set:
+        raw = self.get_setting("secret_dialogs", "") or ""
+        return {s.strip() for s in raw.split(",") if s.strip()}
+
+    def _is_secure(self, dialog_id) -> bool:
+        if self.get_setting("all_chats", True):
+            return True
+        return str(dialog_id) in self._secure_dialogs()
+
+    def _dialog_id_of(self, obj):
+        for attr in ("dialog_id", "peer", "chatId", "userId"):
+            v = getattr(obj, attr, None)
+            if v is not None:
+                return v
+        return None
+
+    # ------------------------------------------------------------- outgoing
+    def on_send_message_hook(self, account: int, params: Any) -> HookResult:
+        if not self.get_setting("enabled", True):
+            return HookResult()
+        text = getattr(params, "message", None)
+        if not isinstance(text, str) or not text.strip():
+            return HookResult()
+        if text.startswith(KEY_MARK):
+            return HookResult()  # already ciphertext
+        if not self._is_secure(self._dialog_id_of(params)):
+            return HookResult()
+        try:
+            e = self._engine()
+            wire = e.encrypt(text)
+            self._persist_otp(e.otp)
+            params.message = wire
+            if self.get_setting("debug", False):
+                self.logger.debug("encrypted %d chars -> %d chars (%s)",
+                                  len(text), len(wire), e.mode)
+            return HookResult(strategy=HookStrategy.MODIFY, params=params)
+        except Exception:
+            self.logger.exception("encrypt failed")
+            return HookResult()
+
+    # -------------------------------------------------------------- incoming
+    def on_update_hook(self, update_name: str, account: int, update: Any) -> HookResult:
+        if update_name not in _INCOMING_UPDATES:
+            return HookResult()
+        if not self.get_setting("enabled", True) or \
+           not self.get_setting("auto_decrypt", True):
+            return HookResult()
+        msg = getattr(update, "message", None)
+        body = getattr(msg, "message", None)
+        if not isinstance(body, str) or KEY_MARK not in body:
+            return HookResult()
+        try:
+            e = self._engine()
+            plain = e.decrypt(body)
+            self._persist_otp(e.otp)
+            msg.message = plain
+            if self.get_setting("debug", False):
+                self.logger.debug("decrypted incoming (%s)", update_name)
+            return HookResult(strategy=HookStrategy.MODIFY, update=update)
+        except Exception as exc:
+            # not ours / wrong key -> leave ciphertext, never crash the update
+            if self.get_setting("debug", False):
+                self.logger.debug("skip incoming: %s", exc)
+            return HookResult()
+
+    # --------------------------------------------------------------- settings
+    def _reload(self, *_a):
+        self.set_setting("_v", self.get_setting("_v", 0) + 1)
+
+    def _import_key(self, value: str):
+        s = (value or "").strip().replace("\n", "").replace(" ", "")
+        if not s:
+            return
+        try:
+            raw = _b64.b64decode(s, validate=True)
+            if len(raw) < 64:
+                raise ValueError("too short")
+            with open(self._key_path(), "wb") as f:
+                f.write(raw)
+            self.set_setting("out_ptr", 0)
+            self.set_setting("in_ptr", len(raw) if self._role() == "A" else 0)
+            from ui.bulletin import BulletinHelper
+            BulletinHelper.show_info(f"Key imported: {len(raw)} bytes")
+        except Exception as e:
+            self.logger.exception("key import failed")
+            try:
+                from ui.bulletin import BulletinHelper
+                BulletinHelper.show_error(f"Bad key: {e}")
+            except Exception:
+                pass
+
+    def _export_key(self):
+        from android_utils import copy_to_clipboard
+        k = self._load_key()
+        copy_to_clipboard(_b64.b64encode(k).decode() if k else "")
+
+    def create_settings(self):
+        key = self._load_key()
+        status = f"{len(key)} bytes" if key else "не задан (нужен для режима otp)"
+        return [
+            Header(text="OTP Secure Chat"),
+            Switch(key="enabled", text="Включить шифрование",
+                   default=True, subtext="Шифровать исходящие и расшифровывать входящие"),
+            Selector(key="mode", text="Алгоритм", default=0,
+                     items=["paranoid: Salsa20+ChaCha20+SHAKE256 + OTP (каскад)",
+                            "pq: SHAKE256-спонж + SHA3-512 MAC (пост-квант)",
+                            "chacha: XChaCha20 + SHA3-256",
+                            "otp: Vernam (одноразовый блокнот)"],
+                     subtext="Ключи и MAC везде из SHAKE256/SHA3 — пост-квантово"),
+            Selector(key="role", text="Роль (сторона)", default=0,
+                     items=["A (forward — ключ с начала)",
+                            "B (backward — ключ с конца)"],
+                     subtext="На двух устройствах должны быть A и B, ключ одинаковый"),
+            Input(key="password", text="Пароль", default="",
+                  subtext="Для chacha/paranoid. Одинаковый на обеих сторонах",
+                  icon="msg_lock"),
+            Divider(text="Ключ OTP (Vernam)"),
+            Text(text=f"Ключ: {status}", icon="msg_key"),
+            EditText(key="key_import", hint="base64 ключа…", multiline=False,
+                     max_length=100000, on_change=self._import_key),
+            Text(text="Скопировать ключ в буфер (для передачи)",
+                 icon="msg_copy", on_click=lambda v: self._export_key()),
+            Divider(text="Область действия"),
+            Switch(key="all_chats", text="Все чаты", default=True,
+                   subtext="Выкл — только чаты из списка ниже"),
+            Input(key="secret_dialogs", text="ID чатов через запятую",
+                  default="", subtext="Например: 123456789,-1001234567890"),
+            Switch(key="auto_decrypt", text="Расшифровывать входящие",
+                   default=True),
+            Switch(key="debug", text="Debug-логи", default=False,
+                   subtext="logcat -s plugin.otp_secure_chat"),
+        ]
