@@ -6,7 +6,6 @@ import base64 as _b64
 from typing import Any
 
 from base_plugin import BasePlugin, HookResult, HookStrategy
-from ui.settings import Header, Switch, Selector, Input, EditText, Text, Divider
 
 __id__ = "otp_secure_chat"
 __name__ = "OTP Secure Chat"
@@ -15,7 +14,7 @@ __description__ = (
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
 __author__ = "@tortureenjoyer"
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -188,39 +187,52 @@ class OTPChatPlugin(BasePlugin):
         k = self._load_key()
         copy_to_clipboard(_b64.b64encode(k).decode() if k else "")
 
+    def _settings_error(self, msg: str):
+        """Render a build error as visible text — no adb needed to read it."""
+        try:
+            from ui.settings import Header, Text
+            return [Header(text="OTP Secure Chat — ОШИБКА"),
+                    Text(text=msg[:900], red=True)]
+        except Exception:
+            return []
+
     def create_settings(self):
-        key = self._load_key()
-        status = f"{len(key)} bytes" if key else "не задан (нужен для режима otp)"
-        return [
-            Header(text="OTP Secure Chat"),
-            Switch(key="enabled", text="Включить шифрование",
-                   default=True, subtext="Шифровать исходящие и расшифровывать входящие"),
-            Selector(key="mode", text="Алгоритм", default=0,
-                     items=["paranoid: Salsa20+ChaCha20+SHAKE256 + OTP (каскад)",
-                            "pq: SHAKE256-спонж + SHA3-512 MAC (пост-квант)",
-                            "chacha: XChaCha20 + SHA3-256",
-                            "otp: Vernam (одноразовый блокнот)"],
-                     subtext="Ключи и MAC везде из SHAKE256/SHA3 — пост-квантово"),
-            Selector(key="role", text="Роль (сторона)", default=0,
-                     items=["A (forward — ключ с начала)",
-                            "B (backward — ключ с конца)"],
-                     subtext="На двух устройствах должны быть A и B, ключ одинаковый"),
-            Input(key="password", text="Пароль", default="",
-                  subtext="Для chacha/paranoid. Одинаковый на обеих сторонах",
-                  icon="msg_lock"),
-            Divider(text="Ключ OTP (Vernam)"),
-            Text(text=f"Ключ: {status}", icon="msg_key"),
-            EditText(key="key_import", hint="base64 ключа…", multiline=False,
-                     max_length=100000, on_change=self._import_key),
-            Text(text="Скопировать ключ в буфер (для передачи)",
-                 icon="msg_copy", on_click=lambda v: self._export_key()),
-            Divider(text="Область действия"),
-            Switch(key="all_chats", text="Все чаты", default=True,
-                   subtext="Выкл — только чаты из списка ниже"),
-            Input(key="secret_dialogs", text="ID чатов через запятую",
-                  default="", subtext="Например: 123456789,-1001234567890"),
-            Switch(key="auto_decrypt", text="Расшифровывать входящие",
-                   default=True),
-            Switch(key="debug", text="Debug-логи", default=False,
-                   subtext="logcat -s plugin.otp_secure_chat"),
-        ]
+        try:
+            from ui.settings import (Header, Divider, Switch, Selector,
+                                     Input, Text, EditText)
+        except Exception as e:
+            return self._settings_error(f"ui.settings import: {e!r}")
+        try:
+            key = self._load_key()
+            status = f"{len(key)} b" if key else "нет (нужен только для otp)"
+            return [
+                Header(text="OTP Secure Chat"),
+                Text(text=f"v{__version__}", subtext="build"),
+                Switch(key="enabled", text="Включить шифрование",
+                       default=True, subtext="Шифровать исходящие и расшифровывать входящие"),
+                Selector(key="mode", text="Алгоритм", default=0,
+                         items=["paranoid: Salsa20+ChaCha20+SHAKE256 + OTP (каскад)",
+                                "pq: SHAKE256-спонж + SHA3-512 MAC (пост-квант)",
+                                "chacha: XChaCha20 + SHA3-256",
+                                "otp: Vernam (одноразовый блокнот)"],
+                         subtext="Ключи и MAC везде из SHAKE256/SHA3 — пост-квантово"),
+                Selector(key="role", text="Роль (сторона)", default=0,
+                         items=["A (forward — ключ с начала)",
+                                "B (backward — ключ с конца)"],
+                         subtext="Только для otp: на двух устройствах A и B"),
+                Input(key="password", text="Пароль", default="",
+                      subtext="Одинаковый на обеих сторонах (chacha/pq/paranoid)"),
+                Divider(),
+                Text(text=f"Ключ OTP: {status}"),
+                EditText(key="key_import", hint="base64 ключа…", multiline=False,
+                         max_length=100000, on_change=self._import_key),
+                Switch(key="all_chats", text="Все чаты", default=True,
+                       subtext="Выкл — только ID из строки ниже"),
+                Input(key="secret_dialogs", text="ID чатов через запятую",
+                      default="", subtext="123456789,-1001234567890"),
+                Switch(key="auto_decrypt", text="Расшифровывать входящие",
+                       default=True),
+                Switch(key="debug", text="Debug-логи", default=False),
+            ]
+        except Exception as e:
+            return self._settings_error(f"build: {e!r}")
