@@ -394,7 +394,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.4.1"
+__version__ = "1.4.2"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -554,8 +554,8 @@ class OTPChatPlugin(BasePlugin):
 
     def _current_dialog_id(self, context):
         for k in ("dialog_id", "chatId", "userId", "chat", "user"):
-            if context.get(k) is not None:
-                v = context[k]
+            v = context.get(k)
+            if v is not None:
                 try:
                     return int(v)          # plain int or a Java Long/Integer
                 except Exception:
@@ -569,21 +569,31 @@ class OTPChatPlugin(BasePlugin):
         try:
             return self._do_enable(context)
         except Exception as e:
-            self._diag("enable EXC: %r ctx=%r" % (e, context))
+            self._diag("enable EXC: %r" % (e,))
             self._bulletin("Ошибка: %r" % (e,), context, error=True)
 
     def _disable_chat(self, context):
         try:
             return self._do_disable(context)
         except Exception as e:
-            self._diag("disable EXC: %r ctx=%r" % (e, context))
+            self._diag("disable EXC: %r" % (e,))
             self._bulletin("Ошибка: %r" % (e,), context, error=True)
 
     def _ctx_dump(self, context):
+        """`context` is a Java HashMap wrapper: use .get()/keys(), never []."""
         try:
-            return {str(k): type(context[k]).__name__ for k in context.keys()}
+            keys = list(context.keys())
         except Exception as e:
-            return "ctx dump failed: %r (%r)" % (e, context)
+            return "keys() failed: %r" % (e,)
+        out = {}
+        for k in keys:
+            kk = str(k)
+            try:
+                v = context.get(k)
+                out[kk] = "%s %r" % (type(v).__name__, v)
+            except Exception as e:
+                out[kk] = "get failed: %r" % (e,)
+        return out
 
     def _do_enable(self, context):
         did = self._current_dialog_id(context)
