@@ -394,7 +394,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.4.4"
+__version__ = "1.5.1"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -738,8 +738,9 @@ class OTPChatPlugin(BasePlugin):
             return HookResult()
         did = self._dialog_id_of(request)
         if not self._is_secure(did):
-            self._diag("req %s peer=%s secure=False set=%s" % (
-                request_name, did, self.get_setting("secret_dialogs", "")))
+            if self.get_setting("debug", False):
+                self._diag("req skip %s peer=%s set=%s" % (
+                    request_name, did, self.get_setting("secret_dialogs", "")))
             return HookResult()
         changed = False
         for field in ("message", "caption"):
@@ -789,20 +790,39 @@ class OTPChatPlugin(BasePlugin):
         if not isinstance(body, str):
             return HookResult()
         did = self._msg_dialog_id(msg)
+        media = getattr(msg, "media", None)
+        cap = getattr(media, "caption", None) if media is not None else None
         mark = KEY_MARK in body
-        # Trace EVERY incoming update: a message we received with no line here
-        # means the update hook itself never fired — otherwise undiagnosable.
-        self._diag("upd %s did=%s mark=%s body=%r" % (
-            update_name, did, mark, body[:60]))
+        cmark = isinstance(cap, str) and KEY_MARK in cap
+        # Log only what matters: marked traffic, chats we encrypt, or debug.
+        # (Logging every incoming message floods the ring buffer and hides bugs.)
+        secure = self._is_secure(did)
+        if mark or cmark or secure or self.get_setting("debug", False):
+            self._diag("upd %s did=%s mark=%s cap=%s secure=%s body=%r" % (
+                update_name, did, mark, cmark, secure, body[:40]))
+        changed = False
         own = self._sent_map().get(body)
         if own is not None:          # our own echo: show the plaintext we sent
             msg.message = own
             self._diag("own outgoing shown as plaintext")
-            return HookResult(strategy=HookStrategy.MODIFY, update=update)
-        if not mark:
-            return HookResult()
-        idx = body.find(KEY_MARK)
-        prefix, wire = (body[:idx], body[idx:]) if idx > 0 else ("", body)
+            changed = True
+        elif mark:
+            plain = self._try_decrypt(body, did, update_name)
+            if plain is not None:
+                msg.message = plain
+                changed = True
+        if cmark:                    # secret caption on a photo/document
+            plain_cap = self._try_decrypt(cap, did, update_name + ":caption")
+            if plain_cap is not None:
+                media.caption = plain_cap
+                changed = True
+        return HookResult(strategy=HookStrategy.MODIFY, update=update) if changed \
+            else HookResult()
+
+    def _try_decrypt(self, text, did, tag):
+        """Decrypt one wire string; returns the plaintext or None (keep as-is)."""
+        idx = text.find(KEY_MARK)
+        prefix, wire = (text[:idx], text[idx:]) if idx > 0 else ("", text)
         if prefix:
             self._diag("marker at offset %d, prefix=%r" % (idx, prefix[:40]))
         try:
@@ -810,16 +830,14 @@ class OTPChatPlugin(BasePlugin):
             e = self._engine(wire_mode)
             plain = e.decrypt(wire)
             self._persist_otp(e.otp)
-            msg.message = prefix + plain
-            self._diag("decrypted incoming %s did=%s mode=%s" % (
-                update_name, did, wire_mode))
+            self._diag("decrypted %s did=%s mode=%s" % (tag, did, wire_mode))
             if self.get_setting("debug", False):
-                self.logger.debug("decrypted incoming (%s)", update_name)
-            return HookResult(strategy=HookStrategy.MODIFY, update=update)
+                self.logger.debug("decrypted incoming (%s)", tag)
+            return prefix + plain
         except Exception as exc:
             # not ours / wrong key -> leave ciphertext, never crash the update
-            self._diag("decrypt skip %s: %r" % (update_name, exc))
-            return HookResult()
+            self._diag("decrypt skip %s did=%s: %r" % (tag, did, exc))
+            return None
 
     def _msg_dialog_id(self, msg):
         """Signed dialog id for a message: channels/chats negative, users positive."""
