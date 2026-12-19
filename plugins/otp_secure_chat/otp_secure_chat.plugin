@@ -394,7 +394,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.5.1"
+__version__ = "1.7.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -420,6 +420,15 @@ _SEND_REQUESTS = (
     "TL_messages_sendMultiMedia",
     "TL_messages_editMessage",
 )
+# Responses that carry messages: history/search/loads. Decrypting here is what
+# makes a chat readable at all — updates alone leave every fetched message in
+# ciphertext (open a chat after a while and everything is still [[OC1|…]).
+_READ_REQUESTS = (
+    "TL_messages_getHistory",
+    "TL_messages_getMessages",
+    "TL_messages_search",
+    "TL_messages_searchGlobal",
+)
 
 
 def _plugin_dir() -> str:
@@ -441,6 +450,8 @@ class OTPChatPlugin(BasePlugin):
         for name in _INCOMING_UPDATES:
             self.add_hook(name)
         for name in _SEND_REQUESTS:
+            self.add_hook(name)
+        for name in _READ_REQUESTS:
             self.add_hook(name)
         self.set_setting("menu_state", self._register_menu())
         self.logger.info("OTP Secure Chat loaded (v%s)", __version__)
@@ -778,6 +789,61 @@ class OTPChatPlugin(BasePlugin):
         return HookResult(strategy=HookStrategy.MODIFY, request=request) if changed \
             else HookResult()
 
+    # Response layer: history, searches and the server echo of our own message
+    # arrive here. Without this the mod shows ciphertext for every fetched
+    # message and for its own sent message.
+    def post_request_hook(self, request_name: str, account: int,
+                          response: Any, error: Any) -> HookResult:
+        if error or response is None:
+            return HookResult()
+        if not self.get_setting("enabled", True) or \
+           not self.get_setting("auto_decrypt", True):
+            return HookResult()
+        try:
+            if self._decrypt_tree(response, 0):
+                self._diag("decrypted %s response" % request_name)
+                return HookResult(strategy=HookStrategy.MODIFY, response=response)
+        except Exception as exc:
+            self._diag("response decrypt failed %s: %r" % (request_name, exc))
+        return HookResult()
+
+    def _decrypt_tree(self, obj, depth: int) -> bool:
+        """Decrypt every marked text/caption reachable from a TL object."""
+        if obj is None or depth > 4:
+            return False
+        if isinstance(obj, (str, bytes, int, float, bool)):
+            return False
+        changed = False
+        body = getattr(obj, "message", None)
+        media = getattr(obj, "media", None)
+        cap = getattr(media, "caption", None) if media is not None else None
+        if isinstance(body, str) and KEY_MARK in body:
+            plain = self._try_decrypt(body, None, "msg")
+            if plain is not None:
+                obj.message = plain
+                changed = True
+        if isinstance(cap, str) and KEY_MARK in cap:
+            plain_cap = self._try_decrypt(cap, None, "caption")
+            if plain_cap is not None:
+                media.caption = plain_cap
+                changed = True
+        for attr in ("messages", "updates", "new_messages", "message",
+                     "media", "reply_to", "action"):
+            try:
+                child = getattr(obj, attr, None)
+            except Exception:
+                continue
+            if child is None or isinstance(child, (str, bytes, int, float, bool)):
+                continue
+            if isinstance(child, (list, tuple)):
+                for item in list(child):
+                    if self._decrypt_tree(item, depth + 1):
+                        changed = True
+            else:
+                if self._decrypt_tree(child, depth + 1):
+                    changed = True
+        return changed
+
     # -------------------------------------------------------------- incoming
     def on_update_hook(self, update_name: str, account: int, update: Any) -> HookResult:
         if update_name not in _INCOMING_UPDATES:
@@ -800,6 +866,17 @@ class OTPChatPlugin(BasePlugin):
         if mark or cmark or secure or self.get_setting("debug", False):
             self._diag("upd %s did=%s mark=%s cap=%s secure=%s body=%r" % (
                 update_name, did, mark, cmark, secure, body[:40]))
+        # Auto-learn: a peer that encrypts to us IS a secret chat. Without this,
+        # the other side must flip a per-chat toggle too — and a master switch
+        # alone then encrypts nothing (the classic "у меня всё включено" trap).
+        if (mark or cmark) and not secure and did is not None and \
+                self.get_setting("auto_learn", True):
+            raw = self._raw_list()
+            if all(self._norm_id(s) != self._norm_id(did) for s in raw):
+                raw.append(str(int(did)))
+                self.set_setting("secret_dialogs", ",".join(raw))
+                self._diag("auto-learn: %s added (incoming is encrypted)" % did)
+                self.set_setting("menu_state", self._register_menu())
         changed = False
         own = self._sent_map().get(body)
         if own is not None:          # our own echo: show the plaintext we sent
@@ -928,6 +1005,10 @@ class OTPChatPlugin(BasePlugin):
                 Switch(key="all_chats", text="Шифровать все чаты",
                        default=False,
                        subtext="Выкл по умолчанию. Включай нужные чаты через меню чата"),
+                Switch(key="auto_learn", text="Авто-включение чата по входящему шифру",
+                       default=True,
+                       subtext="Пришёл шифр от собеседника — чат включается сам, "
+                               "и ответы к нему тоже уйдут зашифрованными"),
                 Input(key="secret_dialogs", text="Чаты (ID):", default="",
                       subtext="Заполняется тумблером в меню чата"),
                 Switch(key="auto_decrypt", text="Расшифровывать входящие",
