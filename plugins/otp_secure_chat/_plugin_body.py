@@ -14,7 +14,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.7.0"
+__version__ = "1.7.2"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -72,6 +72,8 @@ class OTPChatPlugin(BasePlugin):
         for name in _SEND_REQUESTS:
             self.add_hook(name)
         for name in _READ_REQUESTS:
+            self.add_hook(name)
+        for name in ("TL_updates", "TL_updatesCombined", "TL_updatesTooLong"):
             self.add_hook(name)
         self.set_setting("menu_state", self._register_menu())
         self.logger.info("OTP Secure Chat loaded (v%s)", __version__)
@@ -355,6 +357,7 @@ class OTPChatPlugin(BasePlugin):
             m.pop(next(iter(m)))
 
     def on_send_message_hook(self, account: int, params: Any) -> HookResult:
+        self._trace("send", "params")
         # Encryption happens in pre_request_hook, NOT here: this hook runs before
         # the local message is built, so encrypting here would show ciphertext in
         # the sender's own chat. Leave it untouched.
@@ -363,6 +366,7 @@ class OTPChatPlugin(BasePlugin):
     # Request layer: ciphertext goes on the wire, local chat stays readable.
     def pre_request_hook(self, request_name: str, account: int,
                          request: Any) -> HookResult:
+        self._trace("pre", request_name)
         if request_name not in _SEND_REQUESTS:
             return HookResult()
         if not self.get_setting("enabled", True):
@@ -414,6 +418,7 @@ class OTPChatPlugin(BasePlugin):
     # message and for its own sent message.
     def post_request_hook(self, request_name: str, account: int,
                           response: Any, error: Any) -> HookResult:
+        self._trace("post", request_name)
         if error or response is None:
             return HookResult()
         if not self.get_setting("enabled", True) or \
@@ -422,10 +427,42 @@ class OTPChatPlugin(BasePlugin):
         try:
             if self._decrypt_tree(response, 0):
                 self._diag("decrypted %s response" % request_name)
-                return HookResult(strategy=HookStrategy.MODIFY, response=response)
+                return HookResult(strategy=HookStrategy.MODIFY_FINAL,
+                                  response=response)
         except Exception as exc:
             self._diag("response decrypt failed %s: %r" % (request_name, exc))
         return HookResult()
+
+    def on_updates_hook(self, container_name: str, account: int,
+                        updates: Any) -> HookResult:
+        self._trace("upds", container_name)
+        if not self.get_setting("enabled", True) or \
+           not self.get_setting("auto_decrypt", True):
+            return HookResult()
+        try:
+            items = getattr(updates, "updates", None)
+            if isinstance(items, (list, tuple)):
+                for item in list(items):
+                    self.on_update_hook(self._cls_name(item), account, item)
+        except Exception as exc:
+            self._diag("updates container failed: %r" % (exc,))
+        return HookResult()
+
+    def _cls_name(self, obj) -> str:
+        """Java class name of a TL object as our hook registry spells it."""
+        try:
+            n = type(obj).__name__
+        except Exception:
+            return ""
+        for sep in ("$", "."):
+            if sep in n:
+                n = n.split(sep)[-1]
+        return n if n.startswith("TL_") else ""
+
+    def _trace(self, kind: str, name: str):
+        """Hook-entry trace — the only way to see which hooks the build fires."""
+        if self.get_setting("debug", False):
+            self._diag("hook %s %s" % (kind, name))
 
     def _decrypt_tree(self, obj, depth: int) -> bool:
         """Decrypt every marked text/caption reachable from a TL object."""
@@ -466,6 +503,7 @@ class OTPChatPlugin(BasePlugin):
 
     # -------------------------------------------------------------- incoming
     def on_update_hook(self, update_name: str, account: int, update: Any) -> HookResult:
+        self._trace("upd", update_name)
         if update_name not in _INCOMING_UPDATES:
             return HookResult()
         if not self.get_setting("enabled", True) or \
@@ -586,6 +624,24 @@ class OTPChatPlugin(BasePlugin):
         k = self._load_key()
         copy_to_clipboard(_b64.b64encode(k).decode() if k else "")
 
+    def _copy_logs(self, *_a):
+        """One tap puts the whole diag ring buffer on the clipboard."""
+        try:
+            text = self.get_setting("diag", "") or "(пусто)"
+            from android_utils import copy_to_clipboard
+            copy_to_clipboard(text)
+            self._clipboard = text
+            try:
+                from ui.bulletin import BulletinHelper
+                BulletinHelper.show_info("Логи скопированы (%d симв.)" % len(text))
+            except Exception:
+                pass
+        except Exception as e:
+            self._diag("copy logs failed: %r" % (e,))
+
+    def _clear_logs(self, *_a):
+        self.set_setting("diag", "")
+
     def _settings_error(self, msg: str):
         """Render a build error as visible text — no adb needed to read it."""
         try:
@@ -636,8 +692,10 @@ class OTPChatPlugin(BasePlugin):
                 Switch(key="debug", text="Debug-логи", default=False),
                 Text(text=f"Меню: {self.get_setting('menu_state', '—')}"),
                 Divider(),
-                Text(text="Логи (выдели → скопируй и кинь мне):",
-                     subtext="Что видит плагин в хуках"),
+                Text(text="Скопировать логи", accent=True,
+                     subtext="тап — в буфер, долгий тап — очистить",
+                     on_click=self._copy_logs, on_long_click=self._clear_logs),
+                Text(text="Логи:", subtext="что видит плагин в хуках"),
                 EditText(key="diag", hint="пока пусто…", multiline=True,
                          max_length=200000),
             ]
