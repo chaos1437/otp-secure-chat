@@ -14,7 +14,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.4.3"
+__version__ = "1.4.4"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -200,20 +200,12 @@ class OTPChatPlugin(BasePlugin):
             self._bulletin("Ошибка: %r" % (e,), context, error=True)
 
     def _ctx_dump(self, context):
-        """`context` is a Java HashMap wrapper: use .get()/keys(), never []."""
+        """`context` is a Java HashMap wrapper. It has .get() but no keys() and
+        no item access — only repr() shows its contents."""
         try:
-            keys = list(context.keys())
+            return repr(context)[:240]
         except Exception as e:
-            return "keys() failed: %r" % (e,)
-        out = {}
-        for k in keys:
-            kk = str(k)
-            try:
-                v = context.get(k)
-                out[kk] = "%s %r" % (type(v).__name__, v)
-            except Exception as e:
-                out[kk] = "get failed: %r" % (e,)
-        return out
+            return "ctx dump failed: %r" % (e,)
 
     def _do_enable(self, context):
         did = self._current_dialog_id(context)
@@ -418,11 +410,10 @@ class OTPChatPlugin(BasePlugin):
             return HookResult()
         did = self._msg_dialog_id(msg)
         mark = KEY_MARK in body
-        # Always leave a trace for encrypted traffic and for chats we consider
-        # secure — an incoming message with no log line is undiagnosable.
-        if mark or self._is_secure(did) or self.get_setting("debug", False):
-            self._diag("upd %s did=%s mark=%s body=%r" % (
-                update_name, did, mark, body[:80]))
+        # Trace EVERY incoming update: a message we received with no line here
+        # means the update hook itself never fired — otherwise undiagnosable.
+        self._diag("upd %s did=%s mark=%s body=%r" % (
+            update_name, did, mark, body[:60]))
         own = self._sent_map().get(body)
         if own is not None:          # our own echo: show the plaintext we sent
             msg.message = own
