@@ -14,7 +14,7 @@ __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.4.2"
+__version__ = "1.4.3"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -416,19 +416,32 @@ class OTPChatPlugin(BasePlugin):
         body = getattr(msg, "message", None)
         if not isinstance(body, str):
             return HookResult()
+        did = self._msg_dialog_id(msg)
+        mark = KEY_MARK in body
+        # Always leave a trace for encrypted traffic and for chats we consider
+        # secure — an incoming message with no log line is undiagnosable.
+        if mark or self._is_secure(did) or self.get_setting("debug", False):
+            self._diag("upd %s did=%s mark=%s body=%r" % (
+                update_name, did, mark, body[:80]))
         own = self._sent_map().get(body)
         if own is not None:          # our own echo: show the plaintext we sent
             msg.message = own
             self._diag("own outgoing shown as plaintext")
             return HookResult(strategy=HookStrategy.MODIFY, update=update)
-        if KEY_MARK not in body:
+        if not mark:
             return HookResult()
+        idx = body.find(KEY_MARK)
+        prefix, wire = (body[:idx], body[idx:]) if idx > 0 else ("", body)
+        if prefix:
+            self._diag("marker at offset %d, prefix=%r" % (idx, prefix[:40]))
         try:
-            wire_mode = body.split("|", 2)[1] if body.startswith(KEY_MARK) else None
+            wire_mode = wire.split("|", 2)[1] if wire.startswith(KEY_MARK) else None
             e = self._engine(wire_mode)
-            plain = e.decrypt(body)
+            plain = e.decrypt(wire)
             self._persist_otp(e.otp)
-            msg.message = plain
+            msg.message = prefix + plain
+            self._diag("decrypted incoming %s did=%s mode=%s" % (
+                update_name, did, wire_mode))
             if self.get_setting("debug", False):
                 self.logger.debug("decrypted incoming (%s)", update_name)
             return HookResult(strategy=HookStrategy.MODIFY, update=update)
@@ -436,6 +449,25 @@ class OTPChatPlugin(BasePlugin):
             # not ours / wrong key -> leave ciphertext, never crash the update
             self._diag("decrypt skip %s: %r" % (update_name, exc))
             return HookResult()
+
+    def _msg_dialog_id(self, msg):
+        """Signed dialog id for a message: channels/chats negative, users positive."""
+        p = getattr(msg, "peer_id", None)
+        if p is None:
+            return None
+        try:
+            chid = int(getattr(p, "channel_id", 0) or 0)
+            cid = int(getattr(p, "chat_id", 0) or 0)
+            uid = int(getattr(p, "user_id", 0) or 0)
+        except Exception:
+            return None
+        if chid:
+            return -chid
+        if cid:
+            return -cid
+        if uid:
+            return uid
+        return None
 
     # --------------------------------------------------------------- settings
     def _reload(self, *_a):
