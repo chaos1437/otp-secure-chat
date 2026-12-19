@@ -8,13 +8,31 @@ from typing import Any
 
 from base_plugin import BasePlugin, HookResult, HookStrategy
 
+try:                       # Xposed-style hooks are optional across SDK builds
+    from base_plugin import MethodHook
+
+    class _MessageTextHook(MethodHook):
+        """Runs right after a MessageObject computes its text, so whatever the
+        client is about to draw can be replaced with the plaintext."""
+
+        def __init__(self, plugin):
+            self.plugin = plugin
+
+        def after_hooked_method(self, param):
+            try:
+                self.plugin._decrypt_message_object(param.thisObject)
+            except Exception as e:
+                self.plugin._diag_once("hook", "display hook call failed: %r" % (e,))
+except Exception:          # pragma: no cover - build without MethodHook
+    _MessageTextHook = None
+
 __id__ = "otp_secure_chat"
 __name__ = "OTP Secure Chat"
 __description__ = (
     "Шифрование поверх чата: OTP (Vernam) + парольный каскад. "
     "Обычный клиент видит шифротекст, этот мод — открытый текст."
 )
-__version__ = "1.7.2"
+__version__ = "1.8.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -26,6 +44,10 @@ KEY_MARK = "[[OC1|"
 # Streaming key sources are cached per path (a GB file must not be reloaded or
 # held twice; only the needed slice is ever read).
 _KEY_CACHE = {}
+# Decrypted wire text is cached: the display hook runs on every layout pass, and
+# the KDF is deliberately slow, so each ciphertext is decrypted exactly once.
+_PLAIN_CACHE = {}
+_DISPLAY_HOOK = {"tried": False, "ok": 0, "hits": 0}
 _INCOMING_UPDATES = (
     "TL_updateNewMessage",
     "TL_updateNewChannelMessage",
@@ -73,10 +95,116 @@ class OTPChatPlugin(BasePlugin):
             self.add_hook(name)
         for name in _READ_REQUESTS:
             self.add_hook(name)
-        for name in ("TL_updates", "TL_updatesCombined", "TL_updatesTooLong"):
-            self.add_hook(name)
         self.set_setting("menu_state", self._register_menu())
+        self._install_display_hook()
         self.logger.info("OTP Secure Chat loaded (v%s)", __version__)
+
+    # ------------------------------------------------------- display-level hook
+    def _install_display_hook(self):
+        """Rewrite the rendered text of a message at the model level.
+
+        This is the only mechanism that also covers history, search results and
+        our own sent messages — request/update hooks never see those.
+        """
+        if _DISPLAY_HOOK["tried"]:
+            return
+        _DISPLAY_HOOK["tried"] = True
+        if not self.get_setting("display_hook", True):
+            return
+        MO = None
+        find_class = None
+        try:
+            import hook_utils as _hu
+            find_class = getattr(_hu, "find_class", None)
+        except Exception as e:
+            self._diag("hook_utils import failed: %r" % (e,))
+        for mod_name in ("base_plugin", "hook_utils"):
+            if find_class or MO:
+                break
+            try:
+                mod = __import__(mod_name)
+                find_class = find_class or getattr(mod, "find_class", None)
+            except Exception:
+                pass
+        try:
+            if find_class is not None:
+                MO = find_class("org.telegram.messenger.MessageObject")
+        except Exception as e:
+            self._diag("find_class(MessageObject) failed: %r" % (e,))
+        if MO is None:
+            self._diag("display hook: MessageObject class not found")
+            return
+        handler = _MessageTextHook(self) if _MessageTextHook else None
+        if handler is None:
+            self._diag("display hook: MethodHook unavailable")
+            return
+        total = 0
+        for mname in ("generateLayout", "generateCaption", "generateTextLayout"):
+            try:
+                un = self.hook_all_methods(MO, mname, handler)
+            except Exception as e:
+                self._diag("hook %s failed: %r" % (mname, e))
+                continue
+            total += len(un or [])
+        _DISPLAY_HOOK["ok"] = total
+        self._diag("display hook installed: %d method(s)" % total)
+
+    def _decrypt_message_object(self, obj):
+        """Called from the display hook with a MessageObject instance."""
+        if obj is None:
+            return
+        for field in ("messageText", "caption"):
+            try:
+                val = getattr(obj, field, None)
+            except Exception:
+                continue
+            if val is None or isinstance(val, (int, float, bool)):
+                continue
+            try:
+                text = val if isinstance(val, str) else str(val)
+            except Exception:
+                continue
+            if KEY_MARK not in text:
+                continue
+            plain = self._cache_decrypt(text)
+            if plain is None:
+                continue
+            try:
+                setattr(obj, field, plain)
+                _DISPLAY_HOOK["hits"] += 1
+            except Exception as e:
+                self._diag_once("set %s" % field,
+                                "display set %s failed: %r" % (field, e))
+
+    def _cache_decrypt(self, text):
+        cached = _PLAIN_CACHE.get(text)
+        if cached is not None:
+            return cached
+        idx = text.find(KEY_MARK)
+        if idx < 0:
+            return None
+        prefix, wire = (text[:idx], text[idx:]) if idx > 0 else ("", text)
+        try:
+            wire_mode = wire.split("|", 2)[1] if wire.startswith(KEY_MARK) else None
+            e = self._engine(wire_mode)
+            plain = prefix + e.decrypt(wire)
+        except Exception as exc:
+            self._diag_once("cdec", "display decrypt failed: %r" % (exc,))
+            return None
+        if len(_PLAIN_CACHE) > 400:
+            _PLAIN_CACHE.clear()
+        _PLAIN_CACHE[text] = plain
+        return plain
+
+    def _diag_once(self, key: str, msg: str):
+        """Log a given condition only once — a failed decrypt repeats forever."""
+        seen = getattr(self, "_seen", None)
+        if seen is None:
+            seen = self._seen = set()
+        if key in seen:
+            return
+        seen.add(key)
+        self._diag(msg)
 
     def _register_menu(self) -> str:
         try:
@@ -137,9 +265,9 @@ class OTPChatPlugin(BasePlugin):
     def _diag(self, msg):
         """Ring buffer of the last few events, readable from the settings page."""
         try:
-            line = _time.strftime("%H:%M:%S ") + str(msg)
+            line = _time.strftime("%H:%M:%S ") + str(msg)[:200]
             prev = self.get_setting("diag", "") or ""
-            self.set_setting("diag", (prev + "\n" + line)[-6000:])
+            self.set_setting("diag", (prev + "\n" + line)[-4000:])
         except Exception:
             pass
 
@@ -433,32 +561,6 @@ class OTPChatPlugin(BasePlugin):
             self._diag("response decrypt failed %s: %r" % (request_name, exc))
         return HookResult()
 
-    def on_updates_hook(self, container_name: str, account: int,
-                        updates: Any) -> HookResult:
-        self._trace("upds", container_name)
-        if not self.get_setting("enabled", True) or \
-           not self.get_setting("auto_decrypt", True):
-            return HookResult()
-        try:
-            items = getattr(updates, "updates", None)
-            if isinstance(items, (list, tuple)):
-                for item in list(items):
-                    self.on_update_hook(self._cls_name(item), account, item)
-        except Exception as exc:
-            self._diag("updates container failed: %r" % (exc,))
-        return HookResult()
-
-    def _cls_name(self, obj) -> str:
-        """Java class name of a TL object as our hook registry spells it."""
-        try:
-            n = type(obj).__name__
-        except Exception:
-            return ""
-        for sep in ("$", "."):
-            if sep in n:
-                n = n.split(sep)[-1]
-        return n if n.startswith("TL_") else ""
-
     def _trace(self, kind: str, name: str):
         """Hook-entry trace — the only way to see which hooks the build fires."""
         if self.get_setting("debug", False):
@@ -690,10 +792,16 @@ class OTPChatPlugin(BasePlugin):
                 Switch(key="auto_decrypt", text="Расшифровывать входящие",
                        default=True),
                 Switch(key="debug", text="Debug-логи", default=False),
+                Switch(key="display_hook", text="Перехват отрисовки (MessageObject)",
+                       default=True,
+                       subtext="Расшифровка истории, поиска и своих сообщений"),
+                Text(text="Display-hook: " + (
+                    "ok %d метод(ов), сработок %d" % (_DISPLAY_HOOK["ok"], _DISPLAY_HOOK["hits"])
+                    if _DISPLAY_HOOK["ok"] else "не установлен")),
                 Text(text=f"Меню: {self.get_setting('menu_state', '—')}"),
                 Divider(),
                 Text(text="Скопировать логи", accent=True,
-                     subtext="тап — в буфер, долгий тап — очистить",
+                     subtext="тап — в буфер, долгий — очистить (буфер 4000 симв.)",
                      on_click=self._copy_logs, on_long_click=self._clear_logs),
                 Text(text="Логи:", subtext="что видит плагин в хуках"),
                 EditText(key="diag", hint="пока пусто…", multiline=True,
